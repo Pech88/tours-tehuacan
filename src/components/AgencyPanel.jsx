@@ -1,0 +1,5367 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { supabase, BRAND_INFO, BANK_ACCOUNTS } from '../lib/supabase';
+import { generateBoardingPassDataUrl } from '../lib/ticketGenerator';
+import {
+  formatMXN,
+  DEFAULT_INCLUSIONS,
+  isLodgingInclusion,
+  tourHasLodging,
+  normalizeTourPackages,
+  getTourDisplayPrices,
+  calculateChildUnitPrice,
+  getDateCapacityInfo,
+  formatPackageSelectionsSummary,
+  formatRoomArrangementSummary,
+  PROMO_BENEFIT_OPTIONS,
+  normalizePromoCode,
+  formatPromoBenefitLabel,
+  getPromoCodeStatus,
+} from '../lib/pricing';
+
+function normalizeStatus(status) {
+  return String(status || '').trim().toLowerCase();
+}
+
+function isPaymentPending(payment) {
+  const st = normalizeStatus(payment?.status);
+  return !st || st === 'pending' || st.includes('pend') || st.includes('revis');
+}
+
+function isPaymentConfirmed(payment) {
+  const st = normalizeStatus(payment?.status);
+  return st === 'confirmed' || st.includes('confirm') || st.includes('aprob');
+}
+
+function computeFinancialStatus(totalAmount, totalPaid) {
+  const total = Number(totalAmount) || 0;
+  const paid = Number(totalPaid) || 0;
+  if (total > 0 && paid === total) return 'Liquidada';
+  if (total > 0 && paid > total) return 'Saldo a favor';
+  return 'Reservada';
+}
+
+function isPdfUrl(url) {
+  return String(url || '').toLowerCase().split('?')[0].endsWith('.pdf');
+}
+
+function formatExcelNumber(value) {
+  const num = Number(value) || 0;
+  return Number.isInteger(num) ? String(num) : num.toFixed(2);
+}
+
+function formatWhatsAppPhone(phone) {
+  const digits = String(phone || '').replace(/\D/g, '');
+  if (!digits) return '';
+  return digits.length === 10 ? `52${digits}` : digits;
+}
+
+function buildGmailComposeUrl({ email, subject, body }) {
+  const params = new URLSearchParams({
+    view: 'cm',
+    fs: '1',
+    to: email || '',
+    su: subject || '',
+    body: body || '',
+  });
+  return `https://mail.google.com/mail/?${params.toString()}`;
+}
+
+function formatFileSize(bytes) {
+  const num = Number(bytes) || 0;
+  if (num < 1024) return `${num} B`;
+  if (num < 1024 * 1024) return `${Math.round(num / 1024)} KB`;
+  return `${(num / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function normalizeFocalPoint(focal) {
+  if (!focal || focal === 'center') return { x: 50, y: 50 };
+  if (focal === 'top') return { x: 50, y: 0 };
+  if (focal === 'bottom') return { x: 50, y: 100 };
+  if (typeof focal === 'object' && focal !== null) {
+    const rawX = Number(focal.x);
+    const rawY = Number(focal.y);
+    return {
+      x: Math.min(100, Math.max(0, Number.isFinite(rawX) ? Math.round(rawX) : 50)),
+      y: Math.min(100, Math.max(0, Number.isFinite(rawY) ? Math.round(rawY) : 50)),
+    };
+  }
+  if (typeof focal === 'string') {
+    const match = focal.match(/(\d+(?:\.\d+)?)%\s+(\d+(?:\.\d+)?)%/);
+    if (match) {
+      return {
+        x: Math.min(100, Math.max(0, Math.round(Number(match[1])))),
+        y: Math.min(100, Math.max(0, Math.round(Number(match[2])))),
+      };
+    }
+  }
+  return { x: 50, y: 50 };
+}
+
+function focalToObjectPosition(focal) {
+  const { x, y } = normalizeFocalPoint(focal);
+  return `${x}% ${y}%`;
+}
+
+function DraggableCropPreview({
+  src,
+  alt,
+  focal,
+  onChange,
+  onCommit,
+  heightClass = 'h-44',
+  children = null,
+}) {
+  const containerRef = useRef(null);
+  const imgRef = useRef(null);
+  const dragRef = useRef(null);
+  const [dragging, setDragging] = useState(false);
+
+  const normalized = normalizeFocalPoint(focal);
+
+  const handlePointerDown = (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (!containerRef.current) return;
+    e.preventDefault();
+
+    const rect = containerRef.current.getBoundingClientRect();
+    const cw = Math.max(1, rect.width);
+    const ch = Math.max(1, rect.height);
+    const nw = imgRef.current?.naturalWidth || cw;
+    const nh = imgRef.current?.naturalHeight || ch;
+    const scale = Math.max(cw / nw, ch / nh);
+    const overflowX = Math.max(0, nw * scale - cw);
+    const overflowY = Math.max(0, nh * scale - ch);
+
+    dragRef.current = {
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startX: normalized.x,
+      startY: normalized.y,
+      overflowX,
+      overflowY,
+      moved: false,
+      lastFocal: normalized,
+    };
+
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    } catch {
+      // ignore pointer capture errors
+    }
+    setDragging(true);
+  };
+
+  const handlePointerMove = (e) => {
+    const d = dragRef.current;
+    if (!d || d.pointerId !== e.pointerId) return;
+
+    const dx = e.clientX - d.startClientX;
+    const dy = e.clientY - d.startClientY;
+    if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
+      d.moved = true;
+    }
+
+    const nextX =
+      d.overflowX > 1
+        ? Math.min(100, Math.max(0, Math.round(d.startX - (dx / d.overflowX) * 100)))
+        : d.startX;
+    const nextY =
+      d.overflowY > 1
+        ? Math.min(100, Math.max(0, Math.round(d.startY - (dy / d.overflowY) * 100)))
+        : d.startY;
+
+    const nextFocal = { x: nextX, y: nextY };
+    if (nextFocal.x !== d.lastFocal.x || nextFocal.y !== d.lastFocal.y) {
+      d.lastFocal = nextFocal;
+      onChange?.(nextFocal);
+    }
+  };
+
+  const finishDrag = (e) => {
+    const d = dragRef.current;
+    if (!d || d.pointerId !== e.pointerId) return;
+    dragRef.current = null;
+    setDragging(false);
+    try {
+      e.currentTarget.releasePointerCapture?.(e.pointerId);
+    } catch {
+      // ignore pointer capture errors
+    }
+    if (d.moved) {
+      onCommit?.(d.lastFocal);
+    }
+  };
+
+  return (
+    <div
+      ref={containerRef}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={finishDrag}
+      onPointerCancel={finishDrag}
+      className={`relative overflow-hidden ${heightClass} w-full select-none bg-slate-100`}
+      style={{
+        touchAction: 'none',
+        cursor: dragging ? 'grabbing' : 'grab',
+        userSelect: 'none',
+        WebkitUserSelect: 'none',
+      }}
+    >
+      <img
+        ref={imgRef}
+        src={src}
+        alt={alt}
+        draggable={false}
+        className="h-full w-full object-cover pointer-events-none"
+        style={{
+          objectPosition: `${normalized.x}% ${normalized.y}%`,
+          userSelect: 'none',
+          WebkitUserDrag: 'none',
+        }}
+      />
+
+      {/* Guías sutiles de encuadre solo mientras arrastras */}
+      {dragging && (
+        <div
+          className="pointer-events-none"
+          style={{
+            position: 'absolute',
+            inset: 0,
+            border: '2px solid rgba(37, 99, 235, 0.85)',
+            boxShadow: 'inset 0 0 0 1px rgba(255,255,255,0.6)',
+          }}
+        />
+      )}
+
+      {/* Indicador flotante de interacción */}
+      <span
+        className="pointer-events-none rounded-full px-2.5 py-0.5 text-[10px] font-bold text-white shadow-sm"
+        style={{
+          position: 'absolute',
+          left: '8px',
+          top: '8px',
+          backgroundColor: dragging ? 'rgba(37, 99, 235, 0.9)' : 'rgba(15, 23, 42, 0.68)',
+        }}
+      >
+        {dragging
+          ? `Acomodando (${normalized.x}% · ${normalized.y}%)`
+          : '✋ Arrastra para acomodar'}
+      </span>
+
+      {children}
+    </div>
+  );
+}
+
+function compressImageForUpload(file, mediaType) {
+  return new Promise((resolve) => {
+    if (!file || !String(file.type || '').startsWith('image/')) {
+      resolve({ file, originalSize: file?.size || 0, finalSize: file?.size || 0, compressed: false });
+      return;
+    }
+
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+
+    img.onload = () => {
+      try {
+        const isTicket = mediaType === 'ticket_template';
+        const maxWidth = isTicket ? 1800 : 1400;
+        const maxHeight = isTicket ? 1400 : 1400;
+
+        let targetW = img.naturalWidth || img.width;
+        let targetH = img.naturalHeight || img.height;
+
+        if (targetW > maxWidth || targetH > maxHeight) {
+          const ratio = Math.min(maxWidth / targetW, maxHeight / targetH);
+          targetW = Math.max(1, Math.round(targetW * ratio));
+          targetH = Math.max(1, Math.round(targetH * ratio));
+        }
+
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          URL.revokeObjectURL(objectUrl);
+          resolve({ file, originalSize: file.size, finalSize: file.size, compressed: false });
+          return;
+        }
+
+        const keepPng = isTicket && file.type === 'image/png';
+        if (!keepPng) {
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, targetW, targetH);
+        }
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+
+        const outMime = keepPng ? 'image/png' : 'image/jpeg';
+        const outQuality = isTicket ? 0.88 : 0.82;
+
+        canvas.toBlob(
+          (blob) => {
+            URL.revokeObjectURL(objectUrl);
+            if (!blob || blob.size >= file.size) {
+              resolve({
+                file,
+                originalSize: file.size,
+                finalSize: file.size,
+                compressed: false,
+                width: targetW,
+                height: targetH,
+              });
+              return;
+            }
+            const baseName = file.name.replace(/\.[^/.]+$/, '');
+            const ext = keepPng ? 'png' : 'jpg';
+            const optimizedFile = new File([blob], `${baseName}.${ext}`, {
+              type: outMime,
+              lastModified: Date.now(),
+            });
+            resolve({
+              file: optimizedFile,
+              originalSize: file.size,
+              finalSize: optimizedFile.size,
+              compressed: true,
+              width: targetW,
+              height: targetH,
+            });
+          },
+          outMime,
+          outQuality
+        );
+      } catch {
+        URL.revokeObjectURL(objectUrl);
+        resolve({ file, originalSize: file.size, finalSize: file.size, compressed: false });
+      }
+    };
+
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      resolve({ file, originalSize: file.size, finalSize: file.size, compressed: false });
+    };
+
+    img.src = objectUrl;
+  });
+}
+
+function buildWhatsAppUrl({ phone, message, mode }) {
+  const fullPhone = formatWhatsAppPhone(phone);
+  if (!fullPhone) return '';
+  const encodedText = encodeURIComponent(message || '');
+  if (mode === 'desktop') {
+    return `whatsapp://send?phone=${fullPhone}&text=${encodedText}`;
+  }
+  return `https://web.whatsapp.com/send?phone=${fullPhone}&text=${encodedText}`;
+}
+
+export default function AgencyPanel({
+  tours = [],
+  tourDates = [],
+  reservations = [],
+  payments = [],
+  mediaList = [],
+  promoCodes = [],
+  activeBankAccountId = 'maria',
+  onChangeBankAccount,
+  inclusionCatalog = DEFAULT_INCLUSIONS,
+  onSaveInclusionCatalog,
+  activeTicketTemplateId = '',
+  onChangeActiveTicketTemplate,
+  mediaFocalPoints = {},
+  onSaveMediaFocalPoints,
+  onRefreshAll,
+}) {
+  const tourFormRef = useRef(null);
+  const [activeTab, setActiveTab] = useState('pending'); // 'pending' | 'all' | 'excel' | 'tours' | 'media' | 'promos'
+  const [feedback, setFeedback] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  // Preferencia de envío por WhatsApp: 'web' (una sola pestaña fija) | 'desktop' (App de Windows)
+  const [waMode, setWaMode] = useState(() => {
+    try {
+      return localStorage.getItem('tt_wa_mode') || 'web';
+    } catch {
+      return 'web';
+    }
+  });
+  const [savingBankAccount, setSavingBankAccount] = useState(false);
+
+  // Aviso inmediato tras aprobar un abono para notificar sin cambiar de pestaña
+  const [lastApprovedNotice, setLastApprovedNotice] = useState(null);
+
+  // Buscador y filtros para "Todas las reservaciones"
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState('ALL');
+  const [tourFilter, setTourFilter] = useState('ALL');
+  const [selectedReservationId, setSelectedReservationId] = useState(null);
+
+  // Detección de pantalla móvil para abrir detalle como vista completa sin bajar al final
+  const [isMobile, setIsMobile] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    return window.innerWidth < 1024;
+  });
+  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const mq = window.matchMedia('(max-width: 1023px)');
+    const handleChange = (e) => setIsMobile(e.matches);
+    setIsMobile(mq.matches);
+    if (mq.addEventListener) {
+      mq.addEventListener('change', handleChange);
+      return () => mq.removeEventListener('change', handleChange);
+    }
+    mq.addListener(handleChange);
+    return () => mq.removeListener(handleChange);
+  }, []);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    if (isMobile && mobileDetailOpen) {
+      const prevOverflow = document.body.style.overflow;
+      document.body.style.overflow = 'hidden';
+      return () => {
+        document.body.style.overflow = prevOverflow;
+      };
+    }
+    return undefined;
+  }, [isMobile, mobileDetailOpen]);
+
+  // Visor de comprobante / firma
+  const [previewModal, setPreviewModal] = useState({ url: '', title: '' });
+  const [previewZoom, setPreviewZoom] = useState(1);
+
+  // Borradores locales de edición manual y montos a confirmar
+  const [manualEdits, setManualEdits] = useState({});
+  const [confirmAmounts, setConfirmAmounts] = useState({});
+
+  // Formulario unificado de Tours (paquetes, inclusiones, hospedaje y fechas con cupo)
+  const createEmptyTourForm = () => ({
+    id: null,
+    title: '',
+    description: '',
+    card_media_id: '',
+    image_url: '',
+    is_active: true,
+    inclusions: DEFAULT_INCLUSIONS.slice(0, 5),
+    lodging_cost_per_person: '',
+    packages: [
+      {
+        id: `pkg_${Date.now()}`,
+        name: 'Tarifa general',
+        normal_price: '',
+        client_price: '',
+        min_deposit_per_seat: '',
+        includes_lodging: true,
+      },
+    ],
+    dates: [
+      {
+        id: null,
+        departure_date: '',
+        departure_time: '',
+        departure_place: '',
+        total_seats: '47',
+        is_active: true,
+      },
+    ],
+  });
+
+  const [tourForm, setTourForm] = useState(() => createEmptyTourForm());
+  const [deletedDateIds, setDeletedDateIds] = useState([]);
+  const [newInclusionInput, setNewInclusionInput] = useState('');
+  const [viewingTourId, setViewingTourId] = useState(null);
+
+  // Galería / Imágenes y Boleto (secciones separadas + vista previa en vivo)
+  const [ticketUploadForm, setTicketUploadForm] = useState({
+    title: '',
+    file: null,
+    activateOnUpload: true,
+  });
+  const [ticketUploadLocalUrl, setTicketUploadLocalUrl] = useState('');
+  const [cardUploadForm, setCardUploadForm] = useState({
+    title: '',
+    file: null,
+    focalPoint: { x: 50, y: 50 },
+  });
+  const [cardUploadLocalUrl, setCardUploadLocalUrl] = useState('');
+  const [draftFocalMap, setDraftFocalMap] = useState({});
+  const [renameMap, setRenameMap] = useState({});
+
+  // Vista previa en vivo del pase de abordar
+  const [previewTemplateTarget, setPreviewTemplateTarget] = useState('active'); // 'active' | 'none' | 'draft' | mediaId
+  const [previewSampleTourId, setPreviewSampleTourId] = useState('');
+  const [liveTicketPreviewUrl, setLiveTicketPreviewUrl] = useState('');
+  const [generatingTicketPreview, setGeneratingTicketPreview] = useState(false);
+
+  // Códigos de viajero (crear / editar con vigencia, cupo, tour y tipo de beneficio)
+  const createEmptyPromoForm = () => ({
+    id: null,
+    code: '',
+    description: '',
+    benefit_type: 'client_price',
+    discount_amount: '',
+    tour_id: '',
+    expires_at: '',
+    max_uses: '',
+    is_active: true,
+  });
+  const [promoForm, setPromoForm] = useState(() => createEmptyPromoForm());
+
+  // Filtros, copiado rápido y detalle de Tabla para Excel
+  const [excelTourFilter, setExcelTourFilter] = useState('ALL');
+  const [excelDateFilter, setExcelDateFilter] = useState('ALL');
+  const [copiedKey, setCopiedKey] = useState('');
+  const [excelDetailId, setExcelDetailId] = useState(null);
+
+  const clearMessages = () => {
+    setFeedback('');
+    setErrorMsg('');
+  };
+
+  const handleChangeWaMode = (nextMode) => {
+    setWaMode(nextMode);
+    try {
+      localStorage.setItem('tt_wa_mode', nextMode);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handleSelectBankAccount = async (nextAccountId) => {
+    clearMessages();
+    if (!onChangeBankAccount) return;
+    setSavingBankAccount(true);
+    try {
+      const result = await onChangeBankAccount(nextAccountId);
+      const chosen = BANK_ACCOUNTS.find((acc) => acc.id === nextAccountId);
+      if (result?.synced) {
+        setFeedback(
+          `Cuenta bancaria activa cambiada a ${chosen?.shortLabel || nextAccountId} (${chosen?.holder || ''}).`
+        );
+      } else {
+        setErrorMsg(
+          'La cuenta cambió solo en este navegador. Ejecuta el SQL de la tabla app_settings en Supabase para sincronizarla con todos los clientes.'
+        );
+      }
+    } finally {
+      setSavingBankAccount(false);
+    }
+  };
+
+  const toursById = useMemo(() => {
+    const map = {};
+    tours.forEach((t) => {
+      map[String(t.id)] = t;
+    });
+    return map;
+  }, [tours]);
+
+  const paymentsByReservation = useMemo(() => {
+    const map = {};
+    payments.forEach((p) => {
+      if (!p?.reservation_id) return;
+      const key = String(p.reservation_id);
+      if (!map[key]) map[key] = [];
+      map[key].push(p);
+    });
+    return map;
+  }, [payments]);
+
+  const enrichedReservations = useMemo(() => {
+    return reservations.map((res) => {
+      const tour = toursById[String(res.tour_id)] || null;
+      const resPayments = paymentsByReservation[String(res.id)] || [];
+      const pendingPayments = resPayments.filter(isPaymentPending);
+      const latestConfirmedPayment = resPayments.find(isPaymentConfirmed) || null;
+
+      const finalTotal = Number(res.total_amount) || 0;
+      const effectivePaid = Number(res.total_paid) || 0;
+      const remaining = Math.max(0, finalTotal - effectivePaid);
+      const credit = Math.max(0, effectivePaid - finalTotal);
+      const computedStatus = computeFinancialStatus(finalTotal, effectivePaid);
+
+      const rawStatus = normalizeStatus(res.status);
+      const isUnreviewedNew =
+        !Boolean(res.reviewed_by_agency) &&
+        (!rawStatus ||
+          rawStatus === 'pendiente_confirmacion' ||
+          rawStatus === 'reservada' ||
+          rawStatus === 'nueva' ||
+          rawStatus === 'pendiente');
+
+      const needsReview = pendingPayments.length > 0 || isUnreviewedNew;
+
+      const attendeesText = Array.isArray(res.attendee_names)
+        ? res.attendee_names.join(', ')
+        : String(res.attendee_names || '');
+
+      const totalSeats =
+        Number(res.seats) ||
+        (Number(res.adult_seats || 0) + Number(res.child_seats || 0)) ||
+        1;
+
+      const hasClientPrice = Boolean(
+        String(res.promo_code_used || '').trim() ||
+          (tour &&
+            Number(tour.client_price) > 0 &&
+            Number(tour.normal_price) > Number(tour.client_price) &&
+            Number(res.adult_unit_price) > 0 &&
+            Number(res.adult_unit_price) <= Number(tour.client_price))
+      );
+
+      return {
+        ...res,
+        tour,
+        tourTitle: res.tour_title || tour?.title || 'Tour sin título',
+        departureDate: res.selected_departure_date || res.departure_date || '',
+        resPayments,
+        pendingPayments,
+        latestConfirmedPayment,
+        isUnreviewedNew,
+        needsReview,
+        finalTotal,
+        effectivePaid,
+        remaining,
+        credit,
+        computedStatus,
+        attendeesText,
+        totalSeats,
+        hasClientPrice,
+        clientPriceLabel: hasClientPrice ? 'SI' : 'NO',
+      };
+    });
+  }, [reservations, toursById, paymentsByReservation]);
+
+  const pendingReservations = useMemo(
+    () => enrichedReservations.filter((r) => r.needsReview),
+    [enrichedReservations]
+  );
+
+  const filteredAllReservations = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return enrichedReservations.filter((r) => {
+      if (tourFilter !== 'ALL' && String(r.tour_id) !== String(tourFilter)) return false;
+      if (statusFilter === 'PENDING_REVIEW' && !r.needsReview) return false;
+      if (statusFilter !== 'ALL' && statusFilter !== 'PENDING_REVIEW') {
+        if (normalizeStatus(r.computedStatus) !== normalizeStatus(statusFilter)) return false;
+      }
+      if (!q) return true;
+
+      const haystack = [
+        r.folio,
+        r.holder_name,
+        r.curp,
+        r.phone,
+        r.email,
+        r.emergency_contact,
+        r.tourTitle,
+        r.departureDate,
+        r.attendeesText,
+        r.promo_code_used,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+
+      return haystack.includes(q);
+    });
+  }, [enrichedReservations, searchQuery, statusFilter, tourFilter]);
+
+  const visibleList =
+    activeTab === 'pending' ? pendingReservations : filteredAllReservations;
+
+  const selectedReservation = useMemo(() => {
+    if (!visibleList.length) return null;
+    return (
+      visibleList.find((r) => String(r.id) === String(selectedReservationId)) ||
+      visibleList[0]
+    );
+  }, [visibleList, selectedReservationId]);
+
+  const mobileSelectedReservation = useMemo(() => {
+    if (!selectedReservationId) return null;
+    return (
+      enrichedReservations.find((r) => String(r.id) === String(selectedReservationId)) ||
+      null
+    );
+  }, [enrichedReservations, selectedReservationId]);
+
+  const handleOpenReservationCard = (resId) => {
+    setSelectedReservationId(resId);
+    if (isMobile) {
+      setMobileDetailOpen(true);
+    }
+  };
+
+  const getManualDraft = (res) => {
+    if (manualEdits[res.id]) return manualEdits[res.id];
+    return {
+      total_amount: String(res.finalTotal ?? 0),
+      total_paid: String(res.effectivePaid ?? 0),
+      agency_notes: res.agency_notes || '',
+    };
+  };
+
+  const handleManualFieldChange = (resId, baseRes, field, value) => {
+    const current = getManualDraft(baseRes);
+    setManualEdits((prev) => ({
+      ...prev,
+      [resId]: {
+        ...current,
+        [field]: value,
+      },
+    }));
+  };
+
+  // Construcción de mensajes completos (resumen y confirmación de abono)
+  const buildReservationSummaryPayload = (res) => {
+    const isPaidInFull = res.finalTotal > 0 && res.remaining === 0;
+    const lines = [
+      `Hola ${res.holder_name || ''}, te saludamos de ${BRAND_INFO.agencyName}.`,
+      'Te compartimos el resumen actualizado de tu reservación:',
+      `• Folio: ${res.folio || ''}`,
+      `• Viaje: ${res.tourTitle}${res.departureDate ? ` (${res.departureDate})` : ''}`,
+      `• Asientos: ${res.totalSeats}`,
+      `• Total del viaje: ${formatMXN(res.finalTotal)}`,
+      `• Total abonado: ${formatMXN(res.effectivePaid)}`,
+      isPaidInFull
+        ? '• Estado: Liquidada ($0.00 pendiente)'
+        : `• Saldo pendiente: ${formatMXN(res.remaining)}`,
+    ];
+    if (res.credit > 0) {
+      lines.push(`• Saldo a favor: ${formatMXN(res.credit)}`);
+    }
+    lines.push('Cualquier duda o abono adicional estamos a tus órdenes.');
+
+    return {
+      subject: `Resumen de reservación ${res.folio || ''} - ${BRAND_INFO.agencyName}`,
+      message: lines.join('\n'),
+    };
+  };
+
+  const buildPaymentConfirmationPayload = (res, pay, overrideTotals = null) => {
+    const confirmedAmt = Number(pay?.confirmed_amount ?? pay?.reported_amount ?? 0);
+    const totalAmount = overrideTotals?.finalTotal ?? res.finalTotal;
+    const totalPaid = overrideTotals?.effectivePaid ?? res.effectivePaid;
+    const remaining = Math.max(0, totalAmount - totalPaid);
+    const credit = Math.max(0, totalPaid - totalAmount);
+    const isPaidInFull = totalAmount > 0 && remaining === 0;
+    const paymentKind = pay?.payment_type === 'anticipo' ? 'anticipo' : 'abono';
+
+    const lines = [
+      `Hola ${res.holder_name || ''}, te saludamos de ${BRAND_INFO.agencyName}.`,
+      isPaidInFull
+        ? `¡Confirmamos que tu ${paymentKind} ha sido verificado y tu reservación quedó LIQUIDADA!`
+        : `Confirmamos que tu ${paymentKind} ha sido verificado y aplicado a tu reservación:`,
+      `• Folio: ${res.folio || ''}`,
+      `• Viaje: ${res.tourTitle}${res.departureDate ? ` (${res.departureDate})` : ''}`,
+      `• Monto verificado: ${formatMXN(confirmedAmt)}`,
+      `• Total abonado: ${formatMXN(totalPaid)} de ${formatMXN(totalAmount)}`,
+      isPaidInFull
+        ? '• Estado: Liquidada ($0.00 pendiente)'
+        : `• Saldo restante: ${formatMXN(remaining)}`,
+    ];
+
+    if (credit > 0) {
+      lines.push(`• Saldo a favor: ${formatMXN(credit)}`);
+    }
+
+    lines.push(
+      isPaidInFull
+        ? '¡Muchas gracias por tu preferencia! Nos vemos pronto en el viaje.'
+        : '¡Muchas gracias por tu pago! Cualquier duda estamos a tus órdenes.'
+    );
+
+    const subject = isPaidInFull
+      ? `Reservación liquidada (${res.folio || ''}) - ${BRAND_INFO.agencyName}`
+      : `Abono verificado (${res.folio || ''}) - ${BRAND_INFO.agencyName}`;
+
+    return {
+      subject,
+      message: lines.join('\n'),
+    };
+  };
+
+  // Lanzador unificado: abre Gmail en nueva pestaña con mensaje cargado y WhatsApp (1 pestaña fija o App de Windows)
+  const triggerClientNotification = ({ phone, email, subject, message, channel = 'both' }) => {
+    const hasPhone = Boolean(formatWhatsAppPhone(phone));
+    const hasEmail = Boolean(String(email || '').trim());
+
+    const wantWa = (channel === 'both' || channel === 'whatsapp') && hasPhone;
+    const wantEmail = (channel === 'both' || channel === 'email') && hasEmail;
+
+    if (!wantWa && !wantEmail) {
+      setErrorMsg('Esta reservación no tiene teléfono ni correo registrados para notificar.');
+      return;
+    }
+
+    let blockedPopup = false;
+
+    if (wantEmail) {
+      const gmailUrl = buildGmailComposeUrl({ email, subject, body: message });
+      const emailWin = window.open(gmailUrl, '_blank');
+      if (!emailWin) blockedPopup = true;
+    }
+
+    if (wantWa) {
+      const waUrl = buildWhatsAppUrl({ phone, message, mode: waMode });
+      if (waMode === 'desktop') {
+        const tempLink = document.createElement('a');
+        tempLink.href = waUrl;
+        tempLink.style.display = 'none';
+        document.body.appendChild(tempLink);
+        tempLink.click();
+        document.body.removeChild(tempLink);
+      } else {
+        // Reutiliza siempre la misma pestaña nombrada para WhatsApp Web
+        const waWin = window.open(waUrl, 'tt_whatsapp_web');
+        if (!waWin) blockedPopup = true;
+      }
+    }
+
+    if (blockedPopup) {
+      setFeedback(
+        'Tu navegador bloqueó una segunda pestaña emergente. Haz clic en el ícono de ventanas bloqueadas en la barra de direcciones y elige "Permitir siempre" para abrir Correo y WhatsApp con un solo clic.'
+      );
+    }
+  };
+
+  // Guardar ajuste manual y marcar revisado en Supabase
+  const handleSaveManualReservation = async (res) => {
+    clearMessages();
+    setBusy(true);
+    try {
+      const draft = getManualDraft(res);
+      const newTotal = Math.max(0, Number(draft.total_amount) || 0);
+      const newPaid = Math.max(0, Number(draft.total_paid) || 0);
+      const nextFinancialStatus = computeFinancialStatus(newTotal, newPaid);
+      const nextStatus =
+        nextFinancialStatus === 'Liquidada' ? 'liquidada' : 'confirmada';
+
+      const { error } = await supabase
+        .from('reservations')
+        .update({
+          total_amount: newTotal,
+          total_paid: newPaid,
+          financial_status: nextFinancialStatus,
+          status: nextStatus,
+          agency_notes: draft.agency_notes || '',
+          reviewed_by_agency: true,
+        })
+        .eq('id', res.id);
+
+      if (error) throw error;
+
+      setManualEdits((prev) => {
+        const next = { ...prev };
+        delete next[res.id];
+        return next;
+      });
+
+      await onRefreshAll?.();
+
+      if (res.pendingPayments.length > 0) {
+        setFeedback(
+          `Reservación ${res.folio} guardada. Sigue en pendientes porque tiene ${res.pendingPayments.length} comprobante(s) por aprobar o rechazar.`
+        );
+      } else {
+        setFeedback(`Reservación ${res.folio} actualizada y marcada como revisada.`);
+      }
+    } catch (err) {
+      setErrorMsg(err?.message || 'No se pudo actualizar la reservación.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Aprobar o rechazar un comprobante de reservation_payments
+  const handlePaymentAction = async (type, pay, res) => {
+    clearMessages();
+    setBusy(true);
+    try {
+      if (type === 'approve') {
+        const rawAmt = confirmAmounts[pay.id] ?? pay.reported_amount ?? 0;
+        const confirmedAmt = Number(rawAmt);
+        if (Number.isNaN(confirmedAmt) || confirmedAmt <= 0) {
+          setErrorMsg('Ingresa un monto confirmado mayor a 0 antes de aprobar.');
+          setBusy(false);
+          return;
+        }
+
+        const { error: payErr } = await supabase
+          .from('reservation_payments')
+          .update({
+            status: 'confirmed',
+            confirmed_amount: confirmedAmt,
+          })
+          .eq('id', pay.id);
+
+        if (payErr) throw payErr;
+
+        const nextPaid = (Number(res.total_paid) || 0) + confirmedAmt;
+        const nextFinancialStatus = computeFinancialStatus(res.finalTotal, nextPaid);
+        const nextStatus =
+          nextFinancialStatus === 'Liquidada' ? 'liquidada' : 'confirmada';
+
+        const { error: resErr } = await supabase
+          .from('reservations')
+          .update({
+            total_paid: nextPaid,
+            financial_status: nextFinancialStatus,
+            status: nextStatus,
+            reviewed_by_agency: true,
+          })
+          .eq('id', res.id);
+
+        if (resErr) throw resErr;
+
+        setManualEdits((prev) => {
+          const next = { ...prev };
+          delete next[res.id];
+          return next;
+        });
+
+        const approvedPay = { ...pay, confirmed_amount: confirmedAmt, status: 'confirmed' };
+        const totalsOverride = { finalTotal: res.finalTotal, effectivePaid: nextPaid };
+        const notifPayload = buildPaymentConfirmationPayload(res, approvedPay, totalsOverride);
+
+        setLastApprovedNotice({
+          folio: res.folio,
+          holderName: res.holder_name || 'Cliente',
+          tourTitle: res.tourTitle,
+          phone: res.phone || '',
+          email: res.email || '',
+          confirmedAmount: confirmedAmt,
+          totalPaid: nextPaid,
+          finalTotal: res.finalTotal,
+          remaining: Math.max(0, res.finalTotal - nextPaid),
+          statusLabel: nextFinancialStatus,
+          subject: notifPayload.subject,
+          message: notifPayload.message,
+        });
+
+        setFeedback(
+          `Comprobante aprobado por ${formatMXN(confirmedAmt)}. Nuevo total abonado: ${formatMXN(nextPaid)}.`
+        );
+      } else {
+        const { error: payErr } = await supabase
+          .from('reservation_payments')
+          .update({
+            status: 'rejected',
+            confirmed_amount: 0,
+          })
+          .eq('id', pay.id);
+
+        if (payErr) throw payErr;
+
+        const { error: resErr } = await supabase
+          .from('reservations')
+          .update({
+            reviewed_by_agency: true,
+          })
+          .eq('id', res.id);
+
+        if (resErr) throw resErr;
+
+        setLastApprovedNotice(null);
+        setFeedback('Comprobante marcado como rechazado.');
+      }
+
+      await onRefreshAll?.();
+    } catch (err) {
+      setErrorMsg(err?.message || 'No se pudo procesar el comprobante.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Eliminar reservación (borrando primero sus pagos relacionados)
+  const handleDeleteRes = async (res) => {
+    clearMessages();
+    const ok = window.confirm(
+      `¿Eliminar la reservación ${res.folio || ''} de ${res.holder_name || 'este cliente'}? Esta acción no se puede deshacer.`
+    );
+    if (!ok) return;
+    setBusy(true);
+    try {
+      const { error: payDelErr } = await supabase
+        .from('reservation_payments')
+        .delete()
+        .eq('reservation_id', res.id);
+      if (payDelErr) throw payDelErr;
+
+      const { error: resDelErr } = await supabase
+        .from('reservations')
+        .delete()
+        .eq('id', res.id);
+      if (resDelErr) throw resDelErr;
+
+      setSelectedReservationId(null);
+      setMobileDetailOpen(false);
+      setLastApprovedNotice(null);
+      setFeedback(`Reservación ${res.folio || ''} eliminada.`);
+      await onRefreshAll?.();
+    } catch (err) {
+      setErrorMsg(err?.message || 'No se pudo eliminar la reservación.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Catálogo combinado de elementos "Qué incluye"
+  const availableInclusions = useMemo(() => {
+    const combined = [
+      ...DEFAULT_INCLUSIONS,
+      ...(Array.isArray(inclusionCatalog) ? inclusionCatalog : []),
+      ...(Array.isArray(tourForm.inclusions) ? tourForm.inclusions : []),
+    ];
+    return Array.from(new Set(combined.map((x) => String(x || '').trim()).filter(Boolean)));
+  }, [inclusionCatalog, tourForm.inclusions]);
+
+  const tourFormHasLodging = useMemo(
+    () => Array.isArray(tourForm.inclusions) && tourForm.inclusions.some(isLodgingInclusion),
+    [tourForm.inclusions]
+  );
+
+  const viewingTour = useMemo(() => {
+    if (!viewingTourId) return null;
+    return tours.find((t) => String(t.id) === String(viewingTourId)) || null;
+  }, [tours, viewingTourId]);
+
+  const handleToggleInclusion = (itemText) => {
+    setTourForm((prev) => {
+      const exists = prev.inclusions.includes(itemText);
+      const nextInclusions = exists
+        ? prev.inclusions.filter((x) => x !== itemText)
+        : [...prev.inclusions, itemText];
+      return { ...prev, inclusions: nextInclusions };
+    });
+  };
+
+  const handleAddCustomInclusion = async () => {
+    clearMessages();
+    const cleaned = newInclusionInput.trim();
+    if (!cleaned) return;
+
+    const nextCatalog = Array.from(new Set([...availableInclusions, cleaned]));
+    setTourForm((prev) => ({
+      ...prev,
+      inclusions: prev.inclusions.includes(cleaned)
+        ? prev.inclusions
+        : [...prev.inclusions, cleaned],
+    }));
+    setNewInclusionInput('');
+
+    if (onSaveInclusionCatalog) {
+      const res = await onSaveInclusionCatalog(nextCatalog);
+      if (res?.synced) {
+        setFeedback(`"${cleaned}" se guardó en la lista predeterminada para futuros viajes.`);
+      } else {
+        setFeedback(`"${cleaned}" se agregó localmente para este viaje.`);
+      }
+    }
+  };
+
+  const handleRemoveCustomInclusion = async (itemText) => {
+    if (DEFAULT_INCLUSIONS.includes(itemText)) return;
+    const nextCatalog = availableInclusions.filter((x) => x !== itemText);
+    setTourForm((prev) => ({
+      ...prev,
+      inclusions: prev.inclusions.filter((x) => x !== itemText),
+    }));
+    if (onSaveInclusionCatalog) {
+      await onSaveInclusionCatalog(nextCatalog);
+    }
+  };
+
+  // Paquetes dentro del formulario de tour
+  const handlePackageFieldChange = (pkgIdx, field, value) => {
+    setTourForm((prev) => ({
+      ...prev,
+      packages: prev.packages.map((pkg, idx) =>
+        idx === pkgIdx ? { ...pkg, [field]: value } : pkg
+      ),
+    }));
+  };
+
+  const handleAddPackageRow = () => {
+    setTourForm((prev) => ({
+      ...prev,
+      packages: [
+        ...prev.packages,
+        {
+          id: `pkg_${Date.now()}_${prev.packages.length + 1}`,
+          name: '',
+          normal_price: '',
+          client_price: '',
+          min_deposit_per_seat: '',
+          includes_lodging: true,
+        },
+      ],
+    }));
+  };
+
+  const handleRemovePackageRow = (pkgIdx) => {
+    setTourForm((prev) => {
+      if (prev.packages.length <= 1) return prev;
+      return {
+        ...prev,
+        packages: prev.packages.filter((_, idx) => idx !== pkgIdx),
+      };
+    });
+  };
+
+  // Fechas y asientos totales dentro del formulario de tour
+  const handleDateRowChange = (dateIdx, field, value) => {
+    setTourForm((prev) => ({
+      ...prev,
+      dates: prev.dates.map((dt, idx) =>
+        idx === dateIdx ? { ...dt, [field]: value } : dt
+      ),
+    }));
+  };
+
+  const handleAddDateRow = () => {
+    setTourForm((prev) => ({
+      ...prev,
+      dates: [
+        ...prev.dates,
+        {
+          id: null,
+          departure_date: '',
+          departure_time: prev.dates[0]?.departure_time || '',
+          departure_place: prev.dates[0]?.departure_place || '',
+          total_seats: prev.dates[0]?.total_seats || '47',
+          is_active: true,
+        },
+      ],
+    }));
+  };
+
+  const handleRemoveDateRow = (dateIdx) => {
+    const target = tourForm.dates[dateIdx];
+    if (target?.id) {
+      const cap = getDateCapacityInfo(target, reservations);
+      if (cap.occupiedSeats > 0) {
+        setErrorMsg(
+          `No puedes borrar la fecha ${target.departure_date} porque ya tiene ${cap.occupiedSeats} asiento(s) reservado(s). Puedes desactivarla en su lugar.`
+        );
+        return;
+      }
+      setDeletedDateIds((prev) => [...prev, target.id]);
+    }
+    setTourForm((prev) => ({
+      ...prev,
+      dates: prev.dates.filter((_, idx) => idx !== dateIdx),
+    }));
+  };
+
+  const handleResetTourForm = () => {
+    setTourForm(createEmptyTourForm());
+    setDeletedDateIds([]);
+    clearMessages();
+  };
+
+  // Tours CRUD (Ver / Editar / Eliminar)
+  const handleEditTourClick = (tour) => {
+    clearMessages();
+    const pkgs = normalizeTourPackages(tour).map((p, idx) => ({
+      id: p.id || `pkg_${idx + 1}`,
+      name: p.name || (idx === 0 ? 'Tarifa general' : `Paquete ${idx + 1}`),
+      normal_price: String(p.normal_price ?? ''),
+      client_price: String(p.client_price ?? ''),
+      min_deposit_per_seat: String(p.min_deposit_per_seat ?? ''),
+      includes_lodging: p.includes_lodging !== false,
+    }));
+
+    const existingDates = tourDates
+      .filter((d) => String(d.tour_id) === String(tour.id))
+      .map((d) => ({
+        id: d.id,
+        tour_id: d.tour_id,
+        departure_date: d.departure_date || '',
+        departure_time: d.departure_time || '',
+        departure_place: d.departure_place || '',
+        total_seats: String(d.total_seats ?? 47),
+        is_active: d.is_active !== false,
+      }));
+
+    setDeletedDateIds([]);
+    setTourForm({
+      id: tour.id,
+      title: tour.title || '',
+      description: tour.description || '',
+      card_media_id: tour.card_media_id || '',
+      image_url: tour.image_url || '',
+      is_active: tour.is_active !== false,
+      inclusions: Array.isArray(tour.inclusions) ? [...tour.inclusions] : [],
+      lodging_cost_per_person:
+        tour.lodging_cost_per_person !== undefined && tour.lodging_cost_per_person !== null
+          ? String(tour.lodging_cost_per_person)
+          : '',
+      packages:
+        pkgs.length > 0
+          ? pkgs
+          : [
+              {
+                id: 'pkg_1',
+                name: 'Tarifa general',
+                normal_price: '',
+                client_price: '',
+                min_deposit_per_seat: '',
+                includes_lodging: true,
+              },
+            ],
+      dates:
+        existingDates.length > 0
+          ? existingDates
+          : [
+              {
+                id: null,
+                departure_date: '',
+                departure_time: '',
+                departure_place: '',
+                total_seats: '47',
+                is_active: true,
+              },
+            ],
+    });
+
+    setViewingTourId(null);
+    window.setTimeout(() => {
+      tourFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 50);
+  };
+
+  const handleTourSubmit = async (e) => {
+    e.preventDefault();
+    clearMessages();
+
+    const cleanTitle = tourForm.title.trim();
+    if (!cleanTitle) {
+      setErrorMsg('Escribe el nombre del tour.');
+      return;
+    }
+
+    const hasLodging = tourFormHasLodging;
+    const cleanedPackages = tourForm.packages.map((p, idx) => {
+      const normalPrice = Math.max(0, Number(p.normal_price) || 0);
+      const clientPrice =
+        p.client_price !== '' && p.client_price !== null
+          ? Math.max(0, Number(p.client_price) || 0)
+          : normalPrice;
+      const minDeposit = Math.max(0, Number(p.min_deposit_per_seat) || 0);
+      return {
+        id: p.id || `pkg_${idx + 1}`,
+        name:
+          String(p.name || '').trim() ||
+          (tourForm.packages.length === 1 ? 'Tarifa general' : `Paquete ${idx + 1}`),
+        normal_price: normalPrice,
+        client_price: clientPrice,
+        min_deposit_per_seat: minDeposit,
+        includes_lodging: hasLodging ? p.includes_lodging !== false : false,
+      };
+    });
+
+    if (cleanedPackages.some((p) => p.normal_price <= 0)) {
+      setErrorMsg('Ingresa un Precio normal mayor a $0 en cada paquete del tour.');
+      return;
+    }
+
+    const anyPkgIncludesLodging = hasLodging && cleanedPackages.some((p) => p.includes_lodging);
+    const lodgingCost = hasLodging ? Math.max(0, Number(tourForm.lodging_cost_per_person) || 0) : 0;
+    if (anyPkgIncludesLodging && lodgingCost <= 0) {
+      setErrorMsg(
+        'Marcaste Hospedaje en el viaje. Ingresa el costo de hospedaje por persona ($) para calcular el descuento a menores de 10 años y habitaciones extra.'
+      );
+      return;
+    }
+
+    const validDates = tourForm.dates.filter((d) => String(d.departure_date || '').trim());
+
+    setBusy(true);
+    try {
+      const selectedMedia = mediaList.find(
+        (m) => String(m.id) === String(tourForm.card_media_id)
+      );
+
+      // Para compatibilidad con columnas base, guardamos la tarifa más accesible arriba
+      const minNormalPkg = [...cleanedPackages].sort(
+        (a, b) => a.normal_price - b.normal_price
+      )[0];
+
+      const payload = {
+        title: cleanTitle,
+        description: tourForm.description.trim(),
+        normal_price: minNormalPkg.normal_price,
+        client_price: minNormalPkg.client_price,
+        min_deposit_per_seat: minNormalPkg.min_deposit_per_seat,
+        card_media_id: tourForm.card_media_id || null,
+        image_url: selectedMedia?.file_url || tourForm.image_url || '',
+        is_active: tourForm.is_active,
+        inclusions: tourForm.inclusions,
+        has_lodging: hasLodging,
+        lodging_cost_per_person: lodgingCost,
+        packages: cleanedPackages,
+      };
+
+      let savedTourId = tourForm.id;
+
+      if (tourForm.id) {
+        const { error } = await supabase
+          .from('tours')
+          .update(payload)
+          .eq('id', tourForm.id);
+        if (error) throw error;
+      } else {
+        const { data: insertedTour, error } = await supabase
+          .from('tours')
+          .insert([payload])
+          .select()
+          .single();
+        if (error) throw error;
+        savedTourId = insertedTour?.id;
+      }
+
+      // Sincronizar fechas del tour (eliminadas, actualizadas y nuevas)
+      if (savedTourId) {
+        if (deletedDateIds.length > 0) {
+          const { error: delDateErr } = await supabase
+            .from('tour_dates')
+            .delete()
+            .in('id', deletedDateIds);
+          if (delDateErr) throw delDateErr;
+        }
+
+        const existingDatesToUpdate = validDates.filter((d) => Boolean(d.id));
+        const newDatesToInsert = validDates.filter((d) => !d.id);
+
+        for (const dt of existingDatesToUpdate) {
+          const { error: updErr } = await supabase
+            .from('tour_dates')
+            .update({
+              departure_date: dt.departure_date,
+              departure_time: String(dt.departure_time || '').trim(),
+              departure_place: String(dt.departure_place || '').trim(),
+              total_seats: Math.max(0, Math.floor(Number(dt.total_seats) || 0)),
+              is_active: dt.is_active !== false,
+            })
+            .eq('id', dt.id);
+          if (updErr) throw updErr;
+        }
+
+        if (newDatesToInsert.length > 0) {
+          const { error: insErr } = await supabase.from('tour_dates').insert(
+            newDatesToInsert.map((dt) => ({
+              tour_id: savedTourId,
+              departure_date: dt.departure_date,
+              departure_time: String(dt.departure_time || '').trim(),
+              departure_place: String(dt.departure_place || '').trim(),
+              total_seats: Math.max(0, Math.floor(Number(dt.total_seats) || 0)),
+              is_active: dt.is_active !== false,
+            }))
+          );
+          if (insErr) throw insErr;
+        }
+      }
+
+      setFeedback(
+        tourForm.id
+          ? `Tour "${cleanTitle}" actualizado correctamente (${validDates.length} fecha(s)).`
+          : `Tour "${cleanTitle}" creado correctamente (${validDates.length} fecha(s)).`
+      );
+      setTourForm(createEmptyTourForm());
+      setDeletedDateIds([]);
+      await onRefreshAll?.();
+    } catch (err) {
+      setErrorMsg(
+        err?.message ||
+          'Error al guardar el tour. Verifica que hayas ejecutado el SQL de actualización en Supabase.'
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteTour = async (tour) => {
+    clearMessages();
+    const relatedReservations = reservations.filter(
+      (r) => String(r.tour_id) === String(tour.id)
+    );
+    if (relatedReservations.length > 0) {
+      setErrorMsg(
+        `No se puede eliminar "${tour.title}" porque tiene ${relatedReservations.length} reservación(es) registrada(s). Para ocultarlo a los clientes sin perder el historial, haz clic en Editar y desmarca "Tour activo en catálogo público".`
+      );
+      return;
+    }
+
+    const ok = window.confirm(
+      `¿Eliminar el tour "${tour.title}" y todas sus fechas configuradas? Esta acción no se puede deshacer.`
+    );
+    if (!ok) return;
+
+    setBusy(true);
+    try {
+      const { error: delDatesErr } = await supabase
+        .from('tour_dates')
+        .delete()
+        .eq('tour_id', tour.id);
+      if (delDatesErr) throw delDatesErr;
+
+      const { error: delTourErr } = await supabase
+        .from('tours')
+        .delete()
+        .eq('id', tour.id);
+      if (delTourErr) throw delTourErr;
+
+      if (String(tourForm.id) === String(tour.id)) {
+        setTourForm(createEmptyTourForm());
+        setDeletedDateIds([]);
+      }
+      if (String(viewingTourId) === String(tour.id)) {
+        setViewingTourId(null);
+      }
+
+      setFeedback(`Tour "${tour.title}" eliminado correctamente.`);
+      await onRefreshAll?.();
+    } catch (err) {
+      setErrorMsg(err?.message || 'No se pudo eliminar el tour.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Separación de galería: Plantillas de boleto vs Fotos de tarjetas de viaje
+  const ticketTemplates = useMemo(
+    () => mediaList.filter((m) => m.media_type === 'ticket_template'),
+    [mediaList]
+  );
+
+  const tourCardImages = useMemo(
+    () => mediaList.filter((m) => m.media_type === 'tour_card'),
+    [mediaList]
+  );
+
+  // Plantilla de boleto actualmente efectiva
+  const effectiveActiveTicketTemplate = useMemo(() => {
+    if (activeTicketTemplateId === 'none') return null;
+    if (activeTicketTemplateId) {
+      const found = ticketTemplates.find(
+        (m) => String(m.id) === String(activeTicketTemplateId) && m.is_active !== false
+      );
+      if (found) return found;
+    }
+    return ticketTemplates.find((m) => m.is_active !== false) || null;
+  }, [ticketTemplates, activeTicketTemplateId]);
+
+  // Mapa de qué tours usan cada foto de la galería
+  const toursUsingMediaById = useMemo(() => {
+    const map = {};
+    tourCardImages.forEach((m) => {
+      const usedBy = tours.filter(
+        (t) =>
+          (t.card_media_id && String(t.card_media_id) === String(m.id)) ||
+          (t.image_url && m.file_url && String(t.image_url) === String(m.file_url))
+      );
+      map[String(m.id)] = usedBy;
+    });
+    return map;
+  }, [tourCardImages, tours]);
+
+  // Previsualización local para los archivos seleccionados antes de subir
+  useEffect(() => {
+    if (!ticketUploadForm.file) {
+      setTicketUploadLocalUrl('');
+      return undefined;
+    }
+    const url = URL.createObjectURL(ticketUploadForm.file);
+    setTicketUploadLocalUrl(url);
+    setPreviewTemplateTarget('draft');
+    return () => URL.revokeObjectURL(url);
+  }, [ticketUploadForm.file]);
+
+  useEffect(() => {
+    if (!cardUploadForm.file) {
+      setCardUploadLocalUrl('');
+      return undefined;
+    }
+    const url = URL.createObjectURL(cardUploadForm.file);
+    setCardUploadLocalUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [cardUploadForm.file]);
+
+  // Determinar URL de plantilla a previsualizar en vivo
+  const previewTemplateInfo = useMemo(() => {
+    if (previewTemplateTarget === 'draft' && ticketUploadLocalUrl) {
+      return {
+        url: ticketUploadLocalUrl,
+        label: `Archivo nuevo por subir: ${ticketUploadForm.title.trim() || ticketUploadForm.file?.name || 'Borrador'}`,
+      };
+    }
+    if (previewTemplateTarget === 'none') {
+      return {
+        url: '',
+        label: 'Diseño base limpio (sin imagen de fondo)',
+      };
+    }
+    if (previewTemplateTarget !== 'active') {
+      const target = ticketTemplates.find(
+        (m) => String(m.id) === String(previewTemplateTarget)
+      );
+      if (target) {
+        return {
+          url: target.file_url || '',
+          label: `Vista previa: ${target.title || 'Plantilla'}`,
+        };
+      }
+    }
+    if (effectiveActiveTicketTemplate) {
+      return {
+        url: effectiveActiveTicketTemplate.file_url || '',
+        label: `Plantilla activa: ${effectiveActiveTicketTemplate.title || 'Sin título'}`,
+      };
+    }
+    return {
+      url: '',
+      label: 'Diseño base limpio (aún sin plantilla personalizada activa)',
+    };
+  }, [
+    previewTemplateTarget,
+    ticketUploadLocalUrl,
+    ticketUploadForm.title,
+    ticketUploadForm.file,
+    ticketTemplates,
+    effectiveActiveTicketTemplate,
+  ]);
+
+  // Generar vista previa en vivo del pase de abordar cuando estamos en la pestaña "media"
+  useEffect(() => {
+    if (activeTab !== 'media') return undefined;
+    let cancelled = false;
+
+    const runPreview = async () => {
+      setGeneratingTicketPreview(true);
+      try {
+        const sampleTour =
+          tours.find((t) => String(t.id) === String(previewSampleTourId)) || tours[0] || null;
+        const sampleDate = sampleTour
+          ? tourDates.find(
+              (d) => String(d.tour_id) === String(sampleTour.id) && d.is_active !== false
+            )
+          : null;
+
+        const dataUrl = await generateBoardingPassDataUrl({
+          templateUrl: previewTemplateInfo.url,
+          folio: 'TT-2026-849201',
+          holderName: 'María Fernanda López Hernández',
+          tourTitle: sampleTour?.title || 'Six Flags Christmas in the Park',
+          departureDate: sampleDate?.departure_date || '2026-12-26',
+          departureTime: sampleDate?.departure_time || '05:00 AM',
+          departurePlace: sampleDate?.departure_place || 'Parque Juárez, Frente a Woolworth',
+          adultSeats: 2,
+          childSeats: 1,
+          lapInfants: 0,
+        });
+
+        if (!cancelled) {
+          setLiveTicketPreviewUrl(dataUrl);
+        }
+      } catch {
+        if (!cancelled) {
+          setLiveTicketPreviewUrl('');
+        }
+      } finally {
+        if (!cancelled) {
+          setGeneratingTicketPreview(false);
+        }
+      }
+    };
+
+    runPreview();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, previewTemplateInfo.url, previewSampleTourId, tours, tourDates]);
+
+  const handleSetActiveTicketTemplate = async (templateId, labelText = '') => {
+    clearMessages();
+    if (!onChangeActiveTicketTemplate) return;
+    setBusy(true);
+    try {
+      const res = await onChangeActiveTicketTemplate(templateId);
+      setPreviewTemplateTarget(templateId === 'none' ? 'none' : 'active');
+      if (res?.synced) {
+        setFeedback(
+          templateId === 'none'
+            ? 'Boleto configurado en diseño base limpio (sin imagen de fondo).'
+            : `Plantilla activa actualizada: "${labelText || 'Plantilla seleccionada'}".`
+        );
+      } else {
+        setFeedback(
+          'Plantilla activa guardada en este navegador. Verifica la tabla app_settings en Supabase para sincronizarla.'
+        );
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSetMediaFocalPoint = async (mediaId, nextFocal) => {
+    clearMessages();
+    const normalized = normalizeFocalPoint(nextFocal);
+    const idKey = String(mediaId);
+    const nextMap = {
+      ...(mediaFocalPoints || {}),
+      [idKey]: normalized,
+    };
+    if (onSaveMediaFocalPoints) {
+      const res = await onSaveMediaFocalPoints(nextMap);
+      setDraftFocalMap((prev) => {
+        const copy = { ...prev };
+        delete copy[idKey];
+        return copy;
+      });
+      if (res?.synced) {
+        setFeedback(`Encuadre guardado (${normalized.x}% · ${normalized.y}%).`);
+      } else {
+        setFeedback(`Encuadre actualizado localmente (${normalized.x}% · ${normalized.y}%).`);
+      }
+    }
+  };
+
+  const handleUploadTicketTemplate = async (e) => {
+    e.preventDefault();
+    clearMessages();
+    if (!ticketUploadForm.file) {
+      setErrorMsg('Selecciona una imagen para la plantilla de boleto.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const opt = await compressImageForUpload(ticketUploadForm.file, 'ticket_template');
+      const uploadFile = opt.file;
+      const safeName = `${Date.now()}_${uploadFile.name.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+      const storagePath = `galeria/${safeName}`;
+
+      const { error: uploadErr } = await supabase.storage
+        .from(BRAND_INFO.bucketName)
+        .upload(storagePath, uploadFile, { upsert: false });
+      if (uploadErr) throw uploadErr;
+
+      const { data: urlData } = supabase.storage
+        .from(BRAND_INFO.bucketName)
+        .getPublicUrl(storagePath);
+
+      const cleanTitle =
+        ticketUploadForm.title.trim() || ticketUploadForm.file.name.replace(/\.[^/.]+$/, '');
+
+      const { data: insertedMedia, error: insertErr } = await supabase
+        .from('tour_media')
+        .insert([
+          {
+            title: cleanTitle,
+            media_type: 'ticket_template',
+            file_url: urlData?.publicUrl || '',
+            is_active: true,
+          },
+        ])
+        .select()
+        .single();
+      if (insertErr) throw insertErr;
+
+      if (ticketUploadForm.activateOnUpload && insertedMedia?.id && onChangeActiveTicketTemplate) {
+        await onChangeActiveTicketTemplate(insertedMedia.id);
+        setPreviewTemplateTarget('active');
+      } else if (insertedMedia?.id) {
+        setPreviewTemplateTarget(insertedMedia.id);
+      }
+
+      const sizeNote = opt.compressed
+        ? ` (optimizada: ${formatFileSize(opt.originalSize)} → ${formatFileSize(opt.finalSize)})`
+        : ` (${formatFileSize(opt.finalSize)})`;
+
+      setTicketUploadForm({ title: '', file: null, activateOnUpload: true });
+      setFeedback(
+        `Plantilla "${cleanTitle}" subida${sizeNote}${
+          ticketUploadForm.activateOnUpload ? ' y activada para nuevos boletos.' : '.'
+        }`
+      );
+      await onRefreshAll?.();
+    } catch (err) {
+      setErrorMsg(err?.message || 'Error al subir la plantilla de boleto.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUploadTourCardImage = async (e) => {
+    e.preventDefault();
+    clearMessages();
+    if (!cardUploadForm.file) {
+      setErrorMsg('Selecciona una foto para la tarjeta de viaje.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const opt = await compressImageForUpload(cardUploadForm.file, 'tour_card');
+      const uploadFile = opt.file;
+      const safeName = `${Date.now()}_${uploadFile.name.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+      const storagePath = `galeria/${safeName}`;
+
+      const { error: uploadErr } = await supabase.storage
+        .from(BRAND_INFO.bucketName)
+        .upload(storagePath, uploadFile, { upsert: false });
+      if (uploadErr) throw uploadErr;
+
+      const { data: urlData } = supabase.storage
+        .from(BRAND_INFO.bucketName)
+        .getPublicUrl(storagePath);
+
+      const cleanTitle =
+        cardUploadForm.title.trim() || cardUploadForm.file.name.replace(/\.[^/.]+$/, '');
+
+      const { data: insertedMedia, error: insertErr } = await supabase
+        .from('tour_media')
+        .insert([
+          {
+            title: cleanTitle,
+            media_type: 'tour_card',
+            file_url: urlData?.publicUrl || '',
+            is_active: true,
+          },
+        ])
+        .select()
+        .single();
+      if (insertErr) throw insertErr;
+
+      if (insertedMedia?.id && cardUploadForm.focalPoint && onSaveMediaFocalPoints) {
+        await onSaveMediaFocalPoints({
+          ...(mediaFocalPoints || {}),
+          [String(insertedMedia.id)]: normalizeFocalPoint(cardUploadForm.focalPoint),
+        });
+      }
+
+      const sizeNote = opt.compressed
+        ? ` (comprimida: ${formatFileSize(opt.originalSize)} → ${formatFileSize(opt.finalSize)})`
+        : ` (${formatFileSize(opt.finalSize)})`;
+
+      setCardUploadForm({ title: '', file: null, focalPoint: { x: 50, y: 50 } });
+      setFeedback(`Foto "${cleanTitle}" agregada a la galería${sizeNote}.`);
+      await onRefreshAll?.();
+    } catch (err) {
+      setErrorMsg(err?.message || 'Error al subir la foto.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRenameMedia = async (mediaId) => {
+    const nextTitle = (renameMap[mediaId] || '').trim();
+    if (!nextTitle) return;
+    clearMessages();
+    setBusy(true);
+    try {
+      const { error } = await supabase
+        .from('tour_media')
+        .update({ title: nextTitle })
+        .eq('id', mediaId);
+      if (error) throw error;
+      setRenameMap((prev) => ({ ...prev, [mediaId]: '' }));
+      setFeedback('Nombre de imagen actualizado.');
+      await onRefreshAll?.();
+    } catch (err) {
+      setErrorMsg(err?.message || 'No se pudo renombrar la imagen.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteMedia = async (mediaItem) => {
+    clearMessages();
+    const mediaId = mediaItem?.id;
+    if (!mediaId) return;
+
+    const usedByTours =
+      mediaItem.media_type === 'tour_card'
+        ? toursUsingMediaById[String(mediaId)] || []
+        : [];
+
+    if (usedByTours.length > 0) {
+      const tourNames = usedByTours.map((t) => `• ${t.title}`).join('\n');
+      const okUsed = window.confirm(
+        `¡Atención! La imagen "${mediaItem.title || 'Sin título'}" está en uso en ${usedByTours.length} viaje(s):\n${tourNames}\n\nSi la eliminas, esos viajes mostrarán el logo por defecto hasta que les asignes otra foto. ¿Eliminar de todas formas?`
+      );
+      if (!okUsed) return;
+    } else {
+      const isCurrentlyActiveTpl =
+        mediaItem.media_type === 'ticket_template' &&
+        effectiveActiveTicketTemplate &&
+        String(effectiveActiveTicketTemplate.id) === String(mediaId);
+
+      const confirmText = isCurrentlyActiveTpl
+        ? `La plantilla "${mediaItem.title || 'Sin título'}" es la que está ACTIVA actualmente para generar boletos. ¿Seguro que deseas eliminarla?`
+        : `¿Eliminar "${mediaItem.title || 'esta imagen'}" de la galería?`;
+
+      if (!window.confirm(confirmText)) return;
+    }
+
+    setBusy(true);
+    try {
+      // Desvincular primero de tours que la referencien para evitar error de llave foránea
+      if (usedByTours.length > 0) {
+        for (const t of usedByTours) {
+          const updateFields = {};
+          if (String(t.card_media_id) === String(mediaId)) {
+            updateFields.card_media_id = null;
+          }
+          if (t.image_url && mediaItem.file_url && String(t.image_url) === String(mediaItem.file_url)) {
+            updateFields.image_url = '';
+          }
+          if (Object.keys(updateFields).length > 0) {
+            const { error: unlinkErr } = await supabase
+              .from('tours')
+              .update(updateFields)
+              .eq('id', t.id);
+            if (unlinkErr) throw unlinkErr;
+          }
+        }
+      }
+
+      const { error } = await supabase.from('tour_media').delete().eq('id', mediaId);
+      if (error) throw error;
+
+      // Si era la plantilla activa, limpiar el ajuste para que tome el siguiente disponible o base
+      if (
+        mediaItem.media_type === 'ticket_template' &&
+        String(activeTicketTemplateId) === String(mediaId) &&
+        onChangeActiveTicketTemplate
+      ) {
+        await onChangeActiveTicketTemplate('');
+        setPreviewTemplateTarget('active');
+      }
+
+      if (String(previewTemplateTarget) === String(mediaId)) {
+        setPreviewTemplateTarget('active');
+      }
+
+      setFeedback(`"${mediaItem.title || 'Imagen'}" eliminada correctamente.`);
+      await onRefreshAll?.();
+    } catch (err) {
+      setErrorMsg(err?.message || 'No se pudo eliminar la imagen.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Códigos de viajero (crear, editar, activar/pausar, eliminar y enlaces mágicos)
+  const handleEditPromoClick = (pc) => {
+    clearMessages();
+    const norm = normalizePromoCode(pc);
+    if (!norm) return;
+    setPromoForm({
+      id: norm.id,
+      code: norm.code,
+      description: norm.description,
+      benefit_type: norm.benefit_type,
+      discount_amount: norm.discount_amount > 0 ? String(norm.discount_amount) : '',
+      tour_id: norm.tour_id || '',
+      expires_at: norm.expires_at || '',
+      max_uses: norm.max_uses !== null ? String(norm.max_uses) : '',
+      is_active: norm.is_active !== false,
+    });
+  };
+
+  const handlePromoSubmit = async (e) => {
+    e.preventDefault();
+    clearMessages();
+    const cleanCode = promoForm.code.trim().toUpperCase().replace(/\s+/g, '');
+    if (!cleanCode) {
+      setErrorMsg('Escribe el nombre del código (sin espacios).');
+      return;
+    }
+
+    const needsDiscount =
+      promoForm.benefit_type === 'fixed_discount' ||
+      promoForm.benefit_type === 'client_plus_discount';
+    const discountAmount = needsDiscount
+      ? Math.max(0, Number(promoForm.discount_amount) || 0)
+      : 0;
+    if (needsDiscount && discountAmount <= 0) {
+      setErrorMsg('Ingresa un monto de descuento por asiento mayor a $0.');
+      return;
+    }
+
+    const maxUsesNum =
+      promoForm.max_uses !== '' && promoForm.max_uses !== null && Number(promoForm.max_uses) > 0
+        ? Math.floor(Number(promoForm.max_uses))
+        : null;
+
+    setBusy(true);
+    try {
+      const payload = {
+        code: cleanCode,
+        description: promoForm.description.trim(),
+        benefit_type: promoForm.benefit_type || 'client_price',
+        discount_amount: discountAmount,
+        tour_id: promoForm.tour_id ? String(promoForm.tour_id) : null,
+        expires_at: promoForm.expires_at ? String(promoForm.expires_at).slice(0, 10) : null,
+        max_uses: maxUsesNum,
+        is_active: promoForm.is_active !== false,
+      };
+
+      if (promoForm.id) {
+        const { error } = await supabase
+          .from('promo_codes')
+          .update(payload)
+          .eq('id', promoForm.id);
+        if (error) throw error;
+        setFeedback(`Código ${cleanCode} actualizado correctamente.`);
+      } else {
+        const { error } = await supabase.from('promo_codes').insert([payload]);
+        if (error) throw error;
+        setFeedback(`Código ${cleanCode} creado correctamente.`);
+      }
+
+      setPromoForm(createEmptyPromoForm());
+      await onRefreshAll?.();
+    } catch (err) {
+      setErrorMsg(
+        err?.message ||
+          'No se pudo guardar el código. Verifica que hayas ejecutado el SQL de actualización en Supabase.'
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTogglePromoActive = async (pc) => {
+    clearMessages();
+    setBusy(true);
+    try {
+      const nextActive = pc.is_active === false;
+      const { error } = await supabase
+        .from('promo_codes')
+        .update({ is_active: nextActive })
+        .eq('id', pc.id);
+      if (error) throw error;
+      setFeedback(
+        nextActive
+          ? `Código ${pc.code} activado nuevamente.`
+          : `Código ${pc.code} pausado (conservando su historial de usos).`
+      );
+      await onRefreshAll?.();
+    } catch (err) {
+      setErrorMsg(err?.message || 'No se pudo cambiar el estado del código.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeletePromo = async (pc) => {
+    clearMessages();
+    const ok = window.confirm(
+      `¿Eliminar el código ${pc.code}? Si solo quieres desactivarlo temporalmente sin perder su registro, usa el botón "Pausar".`
+    );
+    if (!ok) return;
+    setBusy(true);
+    try {
+      const { error } = await supabase.from('promo_codes').delete().eq('id', pc.id);
+      if (error) throw error;
+      if (String(promoForm.id) === String(pc.id)) {
+        setPromoForm(createEmptyPromoForm());
+      }
+      setFeedback(`Código ${pc.code} eliminado.`);
+      await onRefreshAll?.();
+    } catch (err) {
+      setErrorMsg(err?.message || 'No se pudo eliminar el código.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const buildPromoMagicLink = (pc) => {
+    if (typeof window === 'undefined') return '';
+    const norm = normalizePromoCode(pc);
+    if (!norm?.code) return '';
+    const base = `${window.location.origin}${window.location.pathname}`;
+    const params = new URLSearchParams();
+    params.set('codigo', norm.code);
+    if (norm.tour_id) {
+      params.set('tour', norm.tour_id);
+    }
+    return `${base}?${params.toString()}`;
+  };
+
+  // Tabla Excel
+  const excelAvailableDates = useMemo(() => {
+    const dateSet = new Set();
+    enrichedReservations.forEach((r) => {
+      if (excelTourFilter !== 'ALL' && String(r.tour_id) !== String(excelTourFilter)) return;
+      if (r.departureDate) dateSet.add(r.departureDate);
+    });
+    return Array.from(dateSet).sort();
+  }, [enrichedReservations, excelTourFilter]);
+
+  const excelRows = useMemo(() => {
+    return enrichedReservations.filter((r) => {
+      if (excelTourFilter !== 'ALL' && String(r.tour_id) !== String(excelTourFilter)) {
+        return false;
+      }
+      if (excelDateFilter !== 'ALL' && r.departureDate !== excelDateFilter) {
+        return false;
+      }
+      return true;
+    });
+  }, [enrichedReservations, excelTourFilter, excelDateFilter]);
+
+  const excelTotals = useMemo(() => {
+    return excelRows.reduce(
+      (acc, r) => ({
+        seats: acc.seats + (Number(r.totalSeats) || 0),
+        total: acc.total + (Number(r.finalTotal) || 0),
+        paid: acc.paid + (Number(r.effectivePaid) || 0),
+        remaining: acc.remaining + (Number(r.remaining) || 0),
+      }),
+      { seats: 0, total: 0, paid: 0, remaining: 0 }
+    );
+  }, [excelRows]);
+
+  const excelDetailRes = useMemo(() => {
+    if (!excelDetailId) return null;
+    return enrichedReservations.find((r) => String(r.id) === String(excelDetailId)) || null;
+  }, [enrichedReservations, excelDetailId]);
+
+  const copyQuickText = async (value, key, label = '') => {
+    try {
+      const text = String(value ?? '');
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      if (label) {
+        setFeedback(`Copiado (${label}): ${text}`);
+      }
+      window.setTimeout(() => {
+        setCopiedKey((prev) => (prev === key ? '' : prev));
+      }, 1500);
+    } catch {
+      setErrorMsg('No se pudo copiar al portapapeles.');
+    }
+  };
+
+  const renderCopyButton = (value, key, label) => {
+    const isCopied = copiedKey === key;
+    return (
+      <button
+        type="button"
+        onClick={() => copyQuickText(value, key, label)}
+        title={`Copiar ${label}`}
+        aria-label={`Copiar ${label}`}
+        className="rounded-lg border px-2 py-0.5 text-[11px] font-semibold transition"
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: '4px',
+          flexShrink: 0,
+          cursor: 'pointer',
+          whiteSpace: 'nowrap',
+          backgroundColor: isCopied ? '#059669' : '#f1f5f9',
+          borderColor: isCopied ? '#059669' : '#cbd5e1',
+          color: isCopied ? '#ffffff' : '#334155',
+        }}
+      >
+        {isCopied ? '✓ Copiado' : 'Copiar'}
+      </button>
+    );
+  };
+
+
+
+  const renderReservationDetail = (res) => {
+    if (!res) {
+      return (
+        <div className="rounded-2xl border border-slate-200 bg-white p-6 text-sm text-slate-500">
+          {activeTab === 'pending'
+            ? 'Todo al día: no hay reservaciones ni comprobantes pendientes por revisar.'
+            : 'Selecciona una reservación de la lista para ver su detalle.'}
+        </div>
+      );
+    }
+
+    const draft = getManualDraft(res);
+    const adults = res.adult_seats ?? res.totalSeats;
+    const children = res.child_seats ?? 0;
+    const infants = res.lap_infants ?? 0;
+    const latestConfirmedId = res.latestConfirmedPayment?.id ?? null;
+    const hasContact = Boolean(formatWhatsAppPhone(res.phone) || res.email);
+
+    const handleNotifySummary = (channel) => {
+      const payload = buildReservationSummaryPayload(res);
+      triggerClientNotification({
+        phone: res.phone,
+        email: res.email,
+        subject: payload.subject,
+        message: payload.message,
+        channel,
+      });
+    };
+
+    const handleNotifyPayment = (pay, channel) => {
+      const payload = buildPaymentConfirmationPayload(res, pay);
+      triggerClientNotification({
+        phone: res.phone,
+        email: res.email,
+        subject: payload.subject,
+        message: payload.message,
+        channel,
+      });
+    };
+
+    return (
+      <div className="space-y-5 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4">
+          <div>
+            <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-500">
+              <span className="font-mono font-bold text-slate-800">{res.folio || res.id}</span>
+              <span>·</span>
+              <span
+                className={`rounded-full px-2.5 py-0.5 ${
+                  res.computedStatus === 'Liquidada'
+                    ? 'bg-emerald-100 text-emerald-800'
+                    : res.computedStatus === 'Saldo a favor'
+                    ? 'bg-sky-100 text-sky-800'
+                    : 'bg-amber-100 text-amber-800'
+                }`}
+              >
+                {res.computedStatus}
+              </span>
+              {res.isUnreviewedNew && (
+                <span className="rounded-full bg-violet-100 px-2.5 py-0.5 text-violet-800">
+                  Reserva nueva
+                </span>
+              )}
+              {res.pendingPayments.length > 0 && (
+                <span className="rounded-full bg-blue-100 px-2.5 py-0.5 text-blue-800">
+                  {res.pendingPayments.length} comprobante(s) por validar
+                </span>
+              )}
+            </div>
+            <h3 className="mt-1 text-xl font-bold text-slate-900">
+              {res.holder_name || 'Sin nombre'}
+            </h3>
+            <p className="text-sm text-slate-600">
+              {res.tourTitle} {res.departureDate ? `(${res.departureDate})` : ''}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {hasContact && (
+              <button
+                type="button"
+                onClick={() => handleNotifySummary('both')}
+                className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
+                title="Abre Correo (nueva pestaña) y WhatsApp con el resumen de reservación"
+              >
+                Notificar resumen (WA + Correo)
+              </button>
+            )}
+            {res.latestConfirmedPayment && hasContact && (
+              <button
+                type="button"
+                onClick={() => handleNotifyPayment(res.latestConfirmedPayment, 'both')}
+                className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700"
+                title="Abre Correo (nueva pestaña) y WhatsApp con la confirmación del último abono verificado"
+              >
+                Notificar último abono (WA + Correo)
+              </button>
+            )}
+            {res.signature_url && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPreviewModal({ url: res.signature_url, title: `Firma · ${res.folio}` });
+                  setPreviewZoom(1);
+                }}
+                className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Ver firma
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => handleDeleteRes(res)}
+              className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+            >
+              Eliminar
+            </button>
+          </div>
+        </div>
+
+        <div className="grid gap-3 rounded-xl bg-slate-50 p-4 text-sm sm:grid-cols-2">
+          <div>
+            <span className="font-semibold text-slate-700">CURP:</span>{' '}
+            <span className="font-mono text-slate-800">{res.curp || '—'}</span>
+          </div>
+          <div>
+            <span className="font-semibold text-slate-700">Teléfono:</span>{' '}
+            <span className="text-slate-800">{res.phone || '—'}</span>
+          </div>
+          <div>
+            <span className="font-semibold text-slate-700">Correo:</span>{' '}
+            <span className="text-slate-800">{res.email || '—'}</span>
+          </div>
+          <div>
+            <span className="font-semibold text-slate-700">Emergencia:</span>{' '}
+            <span className="text-slate-800">{res.emergency_contact || '—'}</span>
+          </div>
+          <div>
+            <span className="font-semibold text-slate-700">Asientos:</span>{' '}
+            <span className="text-slate-800">
+              {adults} adulto(s), {children} niño(s)
+            </span>
+          </div>
+          <div>
+            <span className="font-semibold text-slate-700">Niños en piernas:</span>{' '}
+            <span className="text-slate-800">{infants}</span>
+          </div>
+          {res.promo_code_used && (
+            <div className="sm:col-span-2">
+              <span className="font-semibold text-slate-700">Código aplicado:</span>{' '}
+              <span className="rounded bg-blue-100 px-2 py-0.5 text-xs font-bold text-blue-900">
+                {res.promo_code_used}
+              </span>
+            </div>
+          )}
+          {Array.isArray(res.package_selections) && res.package_selections.length > 0 && (
+            <div className="sm:col-span-2">
+              <span className="font-semibold text-slate-700">Paquetes:</span>{' '}
+              <span className="text-slate-800">
+                {formatPackageSelectionsSummary(res.package_selections)}
+              </span>
+            </div>
+          )}
+          {(res.room_summary ||
+            (Array.isArray(res.room_arrangement) && res.room_arrangement.length > 0)) && (
+            <div className="sm:col-span-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-1.5 text-xs text-indigo-950">
+              <span className="font-bold">Acomodo de habitaciones:</span>{' '}
+              <span>
+                {res.room_summary || formatRoomArrangementSummary(res.room_arrangement)}
+              </span>
+            </div>
+          )}
+          <div className="sm:col-span-2">
+            <span className="font-semibold text-slate-700">Asistentes:</span>{' '}
+            <span className="text-slate-800">{res.attendeesText || '—'}</span>
+          </div>
+          <div className="sm:col-span-2 flex flex-wrap gap-4 border-t border-slate-200 pt-2">
+            <span>
+              <strong>Total:</strong> {formatMXN(res.finalTotal)}
+            </span>
+            <span>
+              <strong>Abonado:</strong> {formatMXN(res.effectivePaid)}
+            </span>
+            <span>
+              <strong>Saldo restante:</strong> {formatMXN(res.remaining)}
+            </span>
+            {res.credit > 0 && (
+              <span className="font-semibold text-emerald-700">
+                Saldo a favor: {formatMXN(res.credit)}
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Comprobantes y abonos desde reservation_payments */}
+        <div className="space-y-3">
+          <h4 className="text-sm font-bold text-slate-800">Comprobantes y abonos</h4>
+
+          {res.resPayments.length > 0 ? (
+            <div className="space-y-2.5">
+              {res.resPayments.map((pay) => {
+                const pending = isPaymentPending(pay);
+                const confirmed = isPaymentConfirmed(pay);
+                const isLatestConfirmed = confirmed && String(pay.id) === String(latestConfirmedId);
+                const statusLabel = confirmed
+                  ? 'Confirmado'
+                  : pay.status === 'rejected'
+                  ? 'Rechazado'
+                  : 'Pendiente';
+                const statusClass = confirmed
+                  ? 'bg-emerald-100 text-emerald-800'
+                  : pay.status === 'rejected'
+                  ? 'bg-rose-100 text-rose-800'
+                  : 'bg-amber-100 text-amber-800';
+
+                return (
+                  <div
+                    key={pay.id}
+                    className={`space-y-2 rounded-xl border p-3 text-sm ${
+                      pending ? 'border-blue-300 bg-blue-50/40' : 'border-slate-200 bg-white'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="font-semibold text-slate-900">
+                          {pay.payment_type === 'anticipo' ? 'Anticipo inicial' : 'Abono adicional'} ·{' '}
+                          <span>
+                            Reportado: {formatMXN(pay.reported_amount || 0)}
+                          </span>
+                          {confirmed && (
+                            <span className="ml-2 text-emerald-700">
+                              (Confirmado: {formatMXN(pay.confirmed_amount || 0)})
+                            </span>
+                          )}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {isLatestConfirmed && (
+                          <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[11px] font-bold text-blue-800">
+                            Último verificado
+                          </span>
+                        )}
+                        <span className={`rounded-full px-2.5 py-0.5 text-xs font-bold ${statusClass}`}>
+                          {statusLabel}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {pay.receipt_url && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPreviewModal({
+                                url: pay.receipt_url,
+                                title: `Comprobante (${pay.payment_type || 'abono'}) · ${res.folio}`,
+                              });
+                              setPreviewZoom(1);
+                            }}
+                            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                          >
+                            Ver comprobante
+                          </button>
+                        )}
+                        {confirmed && hasContact && (
+                          <button
+                            type="button"
+                            onClick={() => handleNotifyPayment(pay, 'both')}
+                            className="rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-700"
+                          >
+                            Notificar (WA + Correo)
+                          </button>
+                        )}
+                        {confirmed && res.phone && (
+                          <button
+                            type="button"
+                            onClick={() => handleNotifyPayment(pay, 'whatsapp')}
+                            className="rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
+                          >
+                            Solo WA
+                          </button>
+                        )}
+                        {confirmed && res.email && (
+                          <button
+                            type="button"
+                            onClick={() => handleNotifyPayment(pay, 'email')}
+                            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                          >
+                            Solo Correo
+                          </button>
+                        )}
+                      </div>
+
+                      {pending && (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label className="text-xs font-semibold text-slate-600">
+                            Confirmar ($):
+                          </label>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            value={confirmAmounts[pay.id] ?? String(pay.reported_amount ?? '')}
+                            onChange={(e) =>
+                              setConfirmAmounts((prev) => ({
+                                ...prev,
+                                [pay.id]: e.target.value,
+                              }))
+                            }
+                            className="w-28 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-semibold"
+                          />
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handlePaymentAction('approve', pay, res)}
+                            className="rounded-lg bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                          >
+                            Aprobar
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handlePaymentAction('reject', pay, res)}
+                            className="rounded-lg bg-rose-600 px-3 py-1 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                          >
+                            Rechazar
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : res.receipt_url ? (
+            <div className="flex items-center justify-between rounded-xl border border-slate-200 p-3 text-sm">
+              <div>
+                <p className="font-semibold text-slate-800">Comprobante inicial de reservación</p>
+                <p className="text-xs text-slate-500">
+                  Sin registro en tabla de pagos (reserva previa)
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setPreviewModal({
+                    url: res.receipt_url,
+                    title: `Comprobante inicial · ${res.folio}`,
+                  });
+                  setPreviewZoom(1);
+                }}
+                className="rounded-lg border border-slate-300 px-3 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Ver comprobante
+              </button>
+            </div>
+          ) : (
+            <p className="text-xs text-slate-500">Sin comprobantes registrados.</p>
+          )}
+        </div>
+
+        {/* Ajuste manual y marcado de revisado */}
+        <div className="space-y-3 rounded-xl border border-slate-200 p-4">
+          <h4 className="text-sm font-bold text-slate-800">
+            Ajuste manual de totales y comentario privado de agencia
+          </h4>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label className="block text-xs font-semibold text-slate-600">
+                Total de reservación ($)
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                value={draft.total_amount}
+                onChange={(e) =>
+                  handleManualFieldChange(res.id, res, 'total_amount', e.target.value)
+                }
+                className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600">
+                Cantidad abonada confirmada ($)
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                value={draft.total_paid}
+                onChange={(e) =>
+                  handleManualFieldChange(res.id, res, 'total_paid', e.target.value)
+                }
+                className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-slate-600">
+              Comentario privado (solo visible para ti)
+            </label>
+            <textarea
+              rows={2}
+              value={draft.agency_notes}
+              onChange={(e) =>
+                handleManualFieldChange(res.id, res, 'agency_notes', e.target.value)
+              }
+              className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            />
+          </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => handleSaveManualReservation(res)}
+            className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+          >
+            {busy ? 'Guardando...' : 'Guardar cambios y marcar como revisado'}
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  const renderApprovedNoticeCard = () => {
+    if (!lastApprovedNotice) return null;
+    return (
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-300 bg-emerald-50 px-5 py-4 text-sm text-emerald-950 shadow-sm">
+        <div>
+          <p className="font-bold">
+            Abono verificado ({formatMXN(lastApprovedNotice.confirmedAmount)}) ·{' '}
+            <span className="font-mono">{lastApprovedNotice.folio}</span> ({lastApprovedNotice.holderName})
+          </p>
+          <p className="text-xs text-emerald-800">
+            Total abonado: <strong>{formatMXN(lastApprovedNotice.totalPaid)}</strong> /{' '}
+            {formatMXN(lastApprovedNotice.finalTotal)} · Saldo restante:{' '}
+            <strong>{formatMXN(lastApprovedNotice.remaining)}</strong> ({lastApprovedNotice.statusLabel})
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {(lastApprovedNotice.phone || lastApprovedNotice.email) && (
+            <button
+              type="button"
+              onClick={() =>
+                triggerClientNotification({
+                  phone: lastApprovedNotice.phone,
+                  email: lastApprovedNotice.email,
+                  subject: lastApprovedNotice.subject,
+                  message: lastApprovedNotice.message,
+                  channel: 'both',
+                })
+              }
+              className="rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-700"
+            >
+              Notificar (WA + Correo)
+            </button>
+          )}
+          {lastApprovedNotice.phone && (
+            <button
+              type="button"
+              onClick={() =>
+                triggerClientNotification({
+                  phone: lastApprovedNotice.phone,
+                  email: lastApprovedNotice.email,
+                  subject: lastApprovedNotice.subject,
+                  message: lastApprovedNotice.message,
+                  channel: 'whatsapp',
+                })
+              }
+              className="rounded-lg border border-emerald-400 bg-white px-3 py-2 text-xs font-semibold text-emerald-900 hover:bg-emerald-100"
+            >
+              Solo WA
+            </button>
+          )}
+          {lastApprovedNotice.email && (
+            <button
+              type="button"
+              onClick={() =>
+                triggerClientNotification({
+                  phone: lastApprovedNotice.phone,
+                  email: lastApprovedNotice.email,
+                  subject: lastApprovedNotice.subject,
+                  message: lastApprovedNotice.message,
+                  channel: 'email',
+                })
+              }
+              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+            >
+              Solo Correo
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setLastApprovedNotice(null)}
+            className="rounded-lg border border-emerald-300 bg-white px-2.5 py-2 text-xs font-semibold text-emerald-900 hover:bg-emerald-100"
+          >
+            Cerrar
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="text-xl font-bold text-slate-900">
+              Panel de Agencia · {BRAND_INFO.agencyName}
+            </h2>
+            <p className="text-sm text-slate-500">
+              Revisión de pendientes, historial completo, Excel, tours, fechas, galería y códigos.
+            </p>
+          </div>
+
+          {/* Selectores rápidos juntos: Cuenta bancaria activa + Modo WhatsApp */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 p-1.5 text-xs">
+              <span className="px-2 font-semibold text-slate-600">Cuenta:</span>
+              {BANK_ACCOUNTS.map((acc) => {
+                const isSelected = activeBankAccountId === acc.id;
+                return (
+                  <button
+                    key={acc.id}
+                    type="button"
+                    disabled={savingBankAccount}
+                    onClick={() => handleSelectBankAccount(acc.id)}
+                    className={`rounded-lg px-2.5 py-1 font-semibold transition disabled:opacity-60 ${
+                      isSelected
+                        ? 'bg-blue-600 text-white shadow-sm'
+                        : 'text-slate-700 hover:bg-white'
+                    }`}
+                    title={`${acc.bank} · ${acc.holder} · Cuenta: ${acc.accountNumber} · CLABE: ${acc.clabe}`}
+                  >
+                    {acc.shortLabel}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 p-1.5 text-xs">
+              <span className="px-2 font-semibold text-slate-600">WhatsApp:</span>
+              <button
+                type="button"
+                onClick={() => handleChangeWaMode('web')}
+                className={`rounded-lg px-2.5 py-1 font-semibold transition ${
+                  waMode === 'web'
+                    ? 'bg-emerald-600 text-white shadow-sm'
+                    : 'text-slate-700 hover:bg-white'
+                }`}
+                title="Reutiliza siempre una sola pestaña de WhatsApp Web"
+              >
+                Web (1 pestaña)
+              </button>
+              <button
+                type="button"
+                onClick={() => handleChangeWaMode('desktop')}
+                className={`rounded-lg px-2.5 py-1 font-semibold transition ${
+                  waMode === 'desktop'
+                    ? 'bg-emerald-600 text-white shadow-sm'
+                    : 'text-slate-700 hover:bg-white'
+                }`}
+                title="Abre directamente la aplicación de WhatsApp en Windows sin abrir pestañas extra"
+              >
+                App de Windows
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Pestañas divididas */}
+        <div className="mt-4 flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('pending');
+              setSelectedReservationId(null);
+              setMobileDetailOpen(false);
+            }}
+            className={`flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold transition ${
+              activeTab === 'pending'
+                ? 'bg-blue-600 text-white shadow-sm'
+                : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            <span>Pendientes por revisar</span>
+            <span
+              className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${
+                activeTab === 'pending'
+                  ? 'bg-white/20 text-white'
+                  : pendingReservations.length > 0
+                  ? 'bg-amber-100 text-amber-800'
+                  : 'bg-slate-100 text-slate-600'
+              }`}
+            >
+              {pendingReservations.length}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('all');
+              setSelectedReservationId(null);
+              setMobileDetailOpen(false);
+            }}
+            className={`rounded-xl px-4 py-2 text-xs font-semibold transition ${
+              activeTab === 'all'
+                ? 'bg-blue-600 text-white shadow-sm'
+                : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            Todas las reservaciones ({enrichedReservations.length})
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('excel')}
+            className={`rounded-xl px-4 py-2 text-xs font-semibold transition ${
+              activeTab === 'excel'
+                ? 'bg-blue-600 text-white shadow-sm'
+                : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            Tabla para Excel
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('tours')}
+            className={`rounded-xl px-4 py-2 text-xs font-semibold transition ${
+              activeTab === 'tours'
+                ? 'bg-blue-600 text-white shadow-sm'
+                : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            Tours y Fechas
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('media')}
+            className={`rounded-xl px-4 py-2 text-xs font-semibold transition ${
+              activeTab === 'media'
+                ? 'bg-blue-600 text-white shadow-sm'
+                : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            Imágenes y Boleto
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('promos')}
+            className={`rounded-xl px-4 py-2 text-xs font-semibold transition ${
+              activeTab === 'promos'
+                ? 'bg-blue-600 text-white shadow-sm'
+                : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            Códigos de Viajero
+          </button>
+        </div>
+      </div>
+
+      {/* Aviso directo tras aprobar abono con botón unificado de notificación */}
+      {renderApprovedNoticeCard()}
+
+      {feedback && (
+        <div className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm font-medium text-blue-900">
+          {feedback}
+        </div>
+      )}
+      {errorMsg && (
+        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm font-medium text-rose-800">
+          {errorMsg}
+        </div>
+      )}
+
+      {/* Vista 1 y 2: Pendientes o Todas las reservaciones */}
+      {(activeTab === 'pending' || activeTab === 'all') && (
+        <div className="space-y-5">
+          {activeTab === 'all' && (
+            <div className="grid gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:grid-cols-4">
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-bold uppercase tracking-wide text-slate-500">
+                  Buscador inteligente
+                </label>
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Folio, titular, CURP, teléfono, correo, emergencia o asistentes..."
+                  className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold uppercase tracking-wide text-slate-500">
+                  Filtrar por tour
+                </label>
+                <select
+                  value={tourFilter}
+                  onChange={(e) => setTourFilter(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                >
+                  <option value="ALL">Todos los tours</option>
+                  {tours.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-bold uppercase tracking-wide text-slate-500">
+                  Filtrar por estado
+                </label>
+                <select
+                  value={statusFilter}
+                  onChange={(e) => setStatusFilter(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                >
+                  <option value="ALL">Todos los estados</option>
+                  <option value="PENDING_REVIEW">Con pendientes por revisar</option>
+                  <option value="Reservada">Reservada</option>
+                  <option value="Liquidada">Liquidada</option>
+                  <option value="Saldo a favor">Saldo a favor</option>
+                </select>
+              </div>
+            </div>
+          )}
+
+          <div
+            style={
+              isMobile
+                ? { display: 'block' }
+                : {
+                    display: 'grid',
+                    gridTemplateColumns: 'minmax(0, 5fr) minmax(0, 7fr)',
+                    gap: '20px',
+                    alignItems: 'start',
+                  }
+            }
+          >
+            <div
+              className="space-y-3"
+              style={
+                isMobile
+                  ? undefined
+                  : {
+                      maxHeight: '78vh',
+                      overflowY: 'auto',
+                      paddingRight: '4px',
+                    }
+              }
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                  {activeTab === 'pending'
+                    ? `Pendientes por revisar (${visibleList.length})`
+                    : `Coincidencias encontradas (${visibleList.length})`}
+                </h3>
+                {isMobile && visibleList.length > 0 && (
+                  <span className="text-[11px] font-medium text-slate-400">
+                    Toca una para ver detalle
+                  </span>
+                )}
+              </div>
+
+              {visibleList.length === 0 ? (
+                <div className="rounded-2xl border border-slate-200 bg-white p-5 text-sm text-slate-500">
+                  {activeTab === 'pending'
+                    ? 'Todo al día: no hay reservaciones ni comprobantes pendientes.'
+                    : 'No se encontraron reservaciones con ese criterio.'}
+                </div>
+              ) : (
+                visibleList.map((res) => {
+                  const isSelected = !isMobile && String(selectedReservation?.id) === String(res.id);
+                  const badgeClass =
+                    res.computedStatus === 'Liquidada'
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : res.computedStatus === 'Saldo a favor'
+                      ? 'bg-sky-100 text-sky-800'
+                      : 'bg-amber-100 text-amber-800';
+                  return (
+                    <button
+                      key={res.id}
+                      type="button"
+                      onClick={() => handleOpenReservationCard(res.id)}
+                      className={`w-full rounded-2xl border p-4 text-left transition ${
+                        isSelected
+                          ? 'border-blue-600 bg-blue-50/40 shadow-sm'
+                          : 'border-slate-200 bg-white hover:border-slate-300'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="rounded-md bg-slate-900 px-2 py-0.5 font-mono text-xs font-bold text-white">
+                          {res.folio || 'SIN FOLIO'}
+                        </span>
+                        <span className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${badgeClass}`}>
+                          {res.computedStatus}
+                        </span>
+                      </div>
+                      <p className="mt-2 font-bold text-slate-900">
+                        {res.holder_name || 'Sin nombre'}
+                      </p>
+                      <p className="text-xs text-slate-600">
+                        {res.tourTitle} {res.departureDate ? `· ${res.departureDate}` : ''}
+                      </p>
+                      <div className="mt-2 flex items-center justify-between text-xs text-slate-700">
+                        <span>
+                          Asientos: <strong>{res.totalSeats}</strong>
+                        </span>
+                        <span>
+                          Abonado: <strong>{formatMXN(res.effectivePaid)}</strong> /{' '}
+                          {formatMXN(res.finalTotal)}
+                        </span>
+                      </div>
+                      <div className="mt-2 flex items-center justify-between gap-2">
+                        <div className="flex flex-wrap gap-1.5">
+                          {res.isUnreviewedNew && (
+                            <span className="rounded-full bg-violet-100 px-2 py-0.5 text-[11px] font-semibold text-violet-800">
+                              Reserva nueva
+                            </span>
+                          )}
+                          {res.pendingPayments.length > 0 && (
+                            <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[11px] font-semibold text-blue-800">
+                              {res.pendingPayments.length} comprobante(s) por validar
+                            </span>
+                          )}
+                        </div>
+                        {isMobile && (
+                          <span className="text-[11px] font-bold text-blue-600">
+                            Ver detalle →
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            {!isMobile && (
+              <div style={{ position: 'sticky', top: '16px' }}>
+                {renderReservationDetail(selectedReservation)}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Vista 3: Tabla para Excel */}
+      {activeTab === 'excel' && (
+        <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-base font-bold text-slate-900">Tabla para Excel</h3>
+              <p className="text-xs text-slate-500">
+                Usa el botón Copiar junto a Titular, Asientos o Abonado (en número limpio) para pasarlo a tu Excel, o abre la información completa.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={excelTourFilter}
+                onChange={(e) => {
+                  setExcelTourFilter(e.target.value);
+                  setExcelDateFilter('ALL');
+                }}
+                className="rounded-xl border border-slate-300 px-3 py-2 text-xs"
+              >
+                <option value="ALL">Todos los tours</option>
+                {tours.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.title}
+                  </option>
+                ))}
+              </select>
+              {excelAvailableDates.length > 0 && (
+                <select
+                  value={excelDateFilter}
+                  onChange={(e) => setExcelDateFilter(e.target.value)}
+                  className="rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                >
+                  <option value="ALL">Todas las fechas</option>
+                  {excelAvailableDates.map((dt) => (
+                    <option key={dt} value={dt}>
+                      {dt}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+              <thead className="bg-slate-50 font-bold text-slate-700">
+                <tr>
+                  <th className="px-3 py-2.5">Tour</th>
+                  <th className="px-3 py-2.5">Titular</th>
+                  <th className="px-3 py-2.5 whitespace-nowrap">Asientos</th>
+                  <th className="px-3 py-2.5 text-center whitespace-nowrap">Precio cliente</th>
+                  <th className="px-3 py-2.5 whitespace-nowrap">Total</th>
+                  <th className="px-3 py-2.5 whitespace-nowrap">Abonado</th>
+                  <th className="px-3 py-2.5 whitespace-nowrap">Pendiente por liquidar</th>
+                  <th className="px-3 py-2.5 text-right whitespace-nowrap">Detalle</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {excelRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="px-3 py-6 text-center text-slate-500">
+                      No hay reservaciones para el filtro seleccionado.
+                    </td>
+                  </tr>
+                ) : (
+                  excelRows.map((r) => (
+                    <tr key={r.id} className="hover:bg-slate-50/70">
+                      <td className="px-3 py-2.5 align-middle">
+                        <div className="min-w-0">
+                          <p className="font-semibold text-slate-900">{r.tourTitle}</p>
+                          {r.departureDate && (
+                            <p className="text-[11px] text-slate-500">{r.departureDate}</p>
+                          )}
+                        </div>
+                      </td>
+
+                      <td className="px-3 py-2.5 align-middle">
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                          <span className="font-semibold text-slate-900">
+                            {r.holder_name || '—'}
+                          </span>
+                          {renderCopyButton(r.holder_name || '', `holder-${r.id}`, 'Titular')}
+                        </div>
+                      </td>
+
+                      <td className="px-3 py-2.5 align-middle whitespace-nowrap">
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                          <div>
+                            <span className="font-bold text-slate-900">{r.totalSeats}</span>
+                            {Number(r.lap_infants) > 0 && (
+                              <span className="ml-1 text-[10px] text-slate-500">
+                                (+{r.lap_infants} p.)
+                              </span>
+                            )}
+                          </div>
+                          {renderCopyButton(r.totalSeats, `seats-${r.id}`, 'Asientos')}
+                        </div>
+                      </td>
+
+                      <td className="px-3 py-2.5 align-middle text-center whitespace-nowrap">
+                        <span
+                          className={`inline-block rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
+                            r.hasClientPrice
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-slate-100 text-slate-600'
+                          }`}
+                        >
+                          {r.clientPriceLabel}
+                        </span>
+                      </td>
+
+                      <td className="px-3 py-2.5 align-middle whitespace-nowrap">
+                        <span className="font-semibold text-slate-900">
+                          {formatMXN(r.finalTotal)}
+                        </span>
+                      </td>
+
+                      <td className="px-3 py-2.5 align-middle whitespace-nowrap">
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                          <span className="font-semibold text-emerald-700">
+                            {formatMXN(r.effectivePaid)}
+                          </span>
+                          {renderCopyButton(
+                            formatExcelNumber(r.effectivePaid),
+                            `paid-${r.id}`,
+                            'Abonado'
+                          )}
+                        </div>
+                      </td>
+
+                      <td className="px-3 py-2.5 align-middle whitespace-nowrap">
+                        <span
+                          className="font-bold"
+                          style={{ color: r.remaining > 0 ? '#b45309' : '#047857' }}
+                        >
+                          {formatMXN(r.remaining)}
+                        </span>
+                      </td>
+
+                      <td className="px-3 py-2.5 align-middle text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => setExcelDetailId(r.id)}
+                          className="rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-700"
+                          title="Ver información completa de esta reservación"
+                        >
+                          Ver completo
+                        </button>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+              {excelRows.length > 0 && (
+                <tfoot className="bg-slate-50 font-bold text-slate-900">
+                  <tr>
+                    <td className="px-3 py-2.5" colSpan={2}>
+                      Totales ({excelRows.length} reservación{excelRows.length === 1 ? '' : 'es'})
+                    </td>
+                    <td className="px-3 py-2.5 whitespace-nowrap">{excelTotals.seats}</td>
+                    <td className="px-3 py-2.5" />
+                    <td className="px-3 py-2.5 whitespace-nowrap">
+                      {formatMXN(excelTotals.total)}
+                    </td>
+                    <td className="px-3 py-2.5 whitespace-nowrap text-emerald-700">
+                      {formatMXN(excelTotals.paid)}
+                    </td>
+                    <td
+                      className="px-3 py-2.5 whitespace-nowrap"
+                      style={{ color: excelTotals.remaining > 0 ? '#b45309' : '#047857' }}
+                    >
+                      {formatMXN(excelTotals.remaining)}
+                    </td>
+                    <td className="px-3 py-2.5" />
+                  </tr>
+                </tfoot>
+              )}
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Vista 4: Tours y Fechas */}
+      {activeTab === 'tours' && (
+        <div
+          style={
+            isMobile
+              ? { display: 'flex', flexDirection: 'column', gap: '20px' }
+              : {
+                  display: 'grid',
+                  gridTemplateColumns: 'minmax(0, 7fr) minmax(0, 5fr)',
+                  gap: '20px',
+                  alignItems: 'start',
+                }
+          }
+        >
+          {/* Ficha unificada de creación / edición de tour */}
+          <form
+            ref={tourFormRef}
+            onSubmit={handleTourSubmit}
+            className="space-y-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">
+                  {tourForm.id ? 'Editar ficha de tour' : 'Crear nuevo tour'}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Configura datos generales, inclusiones, hospedaje, paquetes de precios y fechas con cupo.
+                </p>
+              </div>
+              {tourForm.id && (
+                <button
+                  type="button"
+                  onClick={handleResetTourForm}
+                  className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  + Nuevo tour
+                </button>
+              )}
+            </div>
+
+            {/* 1. Datos básicos */}
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-bold text-slate-700">
+                  Nombre del tour *
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="Ej. Six Flags Christmas in the Park / Huatulco Todo Incluido"
+                  value={tourForm.title}
+                  onChange={(e) => setTourForm((p) => ({ ...p, title: e.target.value }))}
+                  className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700">
+                  Descripción breve
+                </label>
+                <textarea
+                  rows={2}
+                  placeholder="Resumen atractivo del viaje que verá el cliente..."
+                  value={tourForm.description}
+                  onChange={(e) => setTourForm((p) => ({ ...p, description: e.target.value }))}
+                  className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700">
+                    Imagen para la ficha (desde galería)
+                  </label>
+                  <select
+                    value={tourForm.card_media_id}
+                    onChange={(e) =>
+                      setTourForm((p) => ({ ...p, card_media_id: e.target.value }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                  >
+                    <option value="">Sin imagen seleccionada</option>
+                    {mediaList
+                      .filter((m) => m.media_type === 'tour_card' && m.is_active !== false)
+                      .map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.title || m.id}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+
+                <div className="flex items-end pb-2">
+                  <label className="flex cursor-pointer items-center gap-2 text-xs font-bold text-slate-700">
+                    <input
+                      type="checkbox"
+                      checked={tourForm.is_active}
+                      onChange={(e) =>
+                        setTourForm((p) => ({ ...p, is_active: e.target.checked }))
+                      }
+                    />
+                    Tour activo en catálogo público
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            {/* 2. Lista predeterminada de Qué incluye + guardar elementos nuevos */}
+            <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
+              <div>
+                <p className="text-xs font-extrabold uppercase tracking-wide text-slate-700">
+                  Qué incluye este viaje
+                </p>
+                <p className="text-[11px] text-slate-500">
+                  Marca o desmarca los elementos que apliquen. Puedes agregar nuevos y quedarán guardados para futuros viajes.
+                </p>
+              </div>
+
+              <div className="space-y-1.5">
+                {availableInclusions.map((item) => {
+                  const checked = tourForm.inclusions.includes(item);
+                  const isCustom = !DEFAULT_INCLUSIONS.includes(item);
+                  return (
+                    <div
+                      key={item}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
+                    >
+                      <label className="flex flex-1 cursor-pointer items-start gap-2 font-medium text-slate-800">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => handleToggleInclusion(item)}
+                          className="mt-0.5"
+                        />
+                        <span>{item}</span>
+                      </label>
+                      {isCustom && (
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveCustomInclusion(item)}
+                          className="rounded px-1.5 py-0.5 text-[11px] font-bold text-rose-600 hover:bg-rose-50"
+                          title="Quitar de la lista predeterminada"
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap gap-2 pt-1">
+                <input
+                  type="text"
+                  value={newInclusionInput}
+                  onChange={(e) => setNewInclusionInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleAddCustomInclusion();
+                    }
+                  }}
+                  placeholder="Agregar nuevo elemento (Ej. Desayuno buffet, Paseo en lancha...)"
+                  className="min-w-[200px] flex-1 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs"
+                />
+                <button
+                  type="button"
+                  onClick={handleAddCustomInclusion}
+                  className="rounded-xl bg-slate-800 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-900"
+                >
+                  + Agregar y guardar
+                </button>
+              </div>
+
+              {/* Configuración automática de hospedaje cuando se marca Hospedaje */}
+              {tourFormHasLodging && (
+                <div className="mt-2 space-y-2 rounded-xl border border-indigo-200 bg-indigo-50/70 p-3.5 text-xs">
+                  <p className="font-extrabold text-indigo-950">
+                    Configuración de hospedaje activada
+                  </p>
+                  <p className="text-[11px] text-indigo-900">
+                    Habitaciones privadas (2 camas matrimoniales): mínimo 2 personas y máximo 4 personas totales (incluyendo niños en piernas). Menores de 10 años no pagan hospedaje.
+                  </p>
+                  <div className="max-w-xs">
+                    <label className="block text-xs font-bold text-indigo-950">
+                      Costo de hospedaje por persona ($) *
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      required={tourFormHasLodging}
+                      placeholder="Ej. 800"
+                      value={tourForm.lodging_cost_per_person}
+                      onChange={(e) =>
+                        setTourForm((p) => ({
+                          ...p,
+                          lodging_cost_per_person: e.target.value,
+                        }))
+                      }
+                      className="mt-1 w-full rounded-xl border border-indigo-300 bg-white px-3 py-2 text-sm font-semibold"
+                    />
+                  </div>
+                  <p className="text-[11px] text-indigo-800">
+                    Este monto se descontará automáticamente del <strong>Precio normal</strong> para calcular el precio de niños menores de 10 años con asiento.
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {/* 3. Paquetes y precios (1 tarifa o múltiples paquetes como Six Flags) */}
+            <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-extrabold uppercase tracking-wide text-slate-700">
+                    Tarifas / Paquetes del viaje
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    Para viajes con un solo precio llena el primer bloque. Si tiene opciones (ej. Solo transporte / Entrada y transporte / Con alimentos), agrega más paquetes.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleAddPackageRow}
+                  className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700"
+                >
+                  + Agregar otro paquete
+                </button>
+              </div>
+
+              <div className="space-y-3">
+                {tourForm.packages.map((pkg, pkgIdx) => {
+                  const pkgHasLodging = tourFormHasLodging && pkg.includes_lodging !== false;
+                  const previewChildPrice = calculateChildUnitPrice({
+                    normalPrice: pkg.normal_price,
+                    clientPrice: pkg.client_price,
+                    hasLodging: pkgHasLodging,
+                    lodgingCostPerPerson: tourForm.lodging_cost_per_person,
+                  });
+                  return (
+                    <div
+                      key={pkg.id || pkgIdx}
+                      className="space-y-2.5 rounded-xl border border-slate-200 bg-white p-3.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-bold text-slate-700">
+                            {tourForm.packages.length > 1
+                              ? `Paquete ${pkgIdx + 1}`
+                              : 'Tarifa principal'}
+                          </span>
+                          {tourFormHasLodging && (
+                            <label className="flex cursor-pointer items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-900">
+                              <input
+                                type="checkbox"
+                                checked={pkg.includes_lodging !== false}
+                                onChange={(e) =>
+                                  handlePackageFieldChange(
+                                    pkgIdx,
+                                    'includes_lodging',
+                                    e.target.checked
+                                  )
+                                }
+                              />
+                              <span>Incluye hospedaje</span>
+                            </label>
+                          )}
+                        </div>
+                        {tourForm.packages.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => handleRemovePackageRow(pkgIdx)}
+                            className="rounded-lg bg-rose-100 px-2.5 py-1 text-[11px] font-semibold text-rose-800 hover:bg-rose-200"
+                          >
+                            Quitar paquete
+                          </button>
+                        )}
+                      </div>
+
+                      {tourForm.packages.length > 1 && (
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600">
+                            Nombre del paquete *
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            placeholder="Ej. Entrada y transporte / Solo transporte / Con alimentos"
+                            value={pkg.name}
+                            onChange={(e) =>
+                              handlePackageFieldChange(pkgIdx, 'name', e.target.value)
+                            }
+                            className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-1.5 text-sm"
+                          />
+                        </div>
+                      )}
+
+                      <div className="grid gap-2.5 sm:grid-cols-3">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600">
+                            Precio normal ($) *
+                          </label>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            required
+                            value={pkg.normal_price}
+                            onChange={(e) =>
+                              handlePackageFieldChange(pkgIdx, 'normal_price', e.target.value)
+                            }
+                            className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-1.5 text-sm"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600">
+                            Precio clientes ($)
+                          </label>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            value={pkg.client_price}
+                            onChange={(e) =>
+                              handlePackageFieldChange(pkgIdx, 'client_price', e.target.value)
+                            }
+                            className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-1.5 text-sm"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600">
+                            Anticipo/asiento ($)
+                          </label>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            value={pkg.min_deposit_per_seat}
+                            onChange={(e) =>
+                              handlePackageFieldChange(
+                                pkgIdx,
+                                'min_deposit_per_seat',
+                                e.target.value
+                              )
+                            }
+                            className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-1.5 text-sm"
+                          />
+                        </div>
+                      </div>
+
+                      {Number(pkg.normal_price) > 0 && (
+                        <p className="text-[11px] text-slate-500">
+                          Niños (≤10 años con asiento) pagarán:{' '}
+                          <strong className="text-slate-800">
+                            {formatMXN(previewChildPrice)}
+                          </strong>
+                          {pkgHasLodging
+                            ? ` (Precio normal ${formatMXN(pkg.normal_price)} − hospedaje ${formatMXN(tourForm.lodging_cost_per_person || 0)})`
+                            : tourFormHasLodging
+                            ? ' (Precio de cliente · paquete sin hospedaje)'
+                            : ' (Precio de cliente)'}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* 4. Fechas disponibles y cantidad de asientos totales por fecha */}
+            <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-extrabold uppercase tracking-wide text-slate-700">
+                    Fechas disponibles y asientos totales por fecha
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    Todos los paquetes del viaje descuentan del mismo cupo del autobús para cada fecha.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleAddDateRow}
+                  className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700"
+                >
+                  + Agregar fecha
+                </button>
+              </div>
+
+              <div className="space-y-2.5">
+                {tourForm.dates.map((dt, dateIdx) => {
+                  const cap = dt.id ? getDateCapacityInfo(dt, reservations) : null;
+                  return (
+                    <div
+                      key={dt.id || `new-date-${dateIdx}`}
+                      className="space-y-2 rounded-xl border border-slate-200 bg-white p-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="font-bold text-slate-700">
+                          Fecha {dateIdx + 1}
+                          {cap && (
+                            <span className="ml-2 rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-700">
+                              Ocupados: {cap.occupiedSeats} / {dt.total_seats || 0}
+                            </span>
+                          )}
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <label className="flex cursor-pointer items-center gap-1 text-[11px] font-semibold text-slate-700">
+                            <input
+                              type="checkbox"
+                              checked={dt.is_active !== false}
+                              onChange={(e) =>
+                                handleDateRowChange(dateIdx, 'is_active', e.target.checked)
+                              }
+                            />
+                            Activa
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveDateRow(dateIdx)}
+                            className="rounded-lg bg-rose-100 px-2 py-0.5 text-[11px] font-semibold text-rose-800 hover:bg-rose-200"
+                          >
+                            Quitar
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                        <div>
+                          <label className="block text-[10px] font-bold uppercase text-slate-500">
+                            Fecha de salida
+                          </label>
+                          <input
+                            type="date"
+                            value={dt.departure_date}
+                            onChange={(e) =>
+                              handleDateRowChange(dateIdx, 'departure_date', e.target.value)
+                            }
+                            className="mt-1 w-full rounded-xl border border-slate-300 px-2.5 py-1.5 text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold uppercase text-slate-500">
+                            Hora salida
+                          </label>
+                          <input
+                            type="text"
+                            placeholder="Ej. 05:00 AM"
+                            value={dt.departure_time}
+                            onChange={(e) =>
+                              handleDateRowChange(dateIdx, 'departure_time', e.target.value)
+                            }
+                            className="mt-1 w-full rounded-xl border border-slate-300 px-2.5 py-1.5 text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold uppercase text-slate-500">
+                            Lugar de salida
+                          </label>
+                          <input
+                            type="text"
+                            placeholder="Ej. Parque Juárez"
+                            value={dt.departure_place}
+                            onChange={(e) =>
+                              handleDateRowChange(dateIdx, 'departure_place', e.target.value)
+                            }
+                            className="mt-1 w-full rounded-xl border border-slate-300 px-2.5 py-1.5 text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold uppercase text-slate-500">
+                            Asientos totales
+                          </label>
+                          <input
+                            type="number"
+                            min="1"
+                            placeholder="47"
+                            value={dt.total_seats}
+                            onChange={(e) =>
+                              handleDateRowChange(dateIdx, 'total_seats', e.target.value)
+                            }
+                            className="mt-1 w-full rounded-xl border border-slate-300 px-2.5 py-1.5 text-xs font-bold"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-2 pt-1">
+              <button
+                type="submit"
+                disabled={busy}
+                className="rounded-xl bg-blue-600 px-5 py-2.5 text-xs font-bold text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                {busy
+                  ? 'Guardando...'
+                  : tourForm.id
+                  ? 'Actualizar ficha de tour'
+                  : 'Guardar nuevo tour'}
+              </button>
+              {tourForm.id && (
+                <button
+                  type="button"
+                  onClick={handleResetTourForm}
+                  className="rounded-xl border border-slate-300 px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Cancelar edición
+                </button>
+              )}
+            </div>
+          </form>
+
+          {/* Lista de Tours existentes con Ver / Editar / Eliminar */}
+          <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div className="flex items-center justify-between">
+              <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                Tours existentes ({tours.length})
+              </h4>
+            </div>
+
+            {tours.length === 0 ? (
+              <p className="text-xs text-slate-500">Aún no hay tours registrados.</p>
+            ) : (
+              tours.map((t) => {
+                const priceInfo = getTourDisplayPrices(t);
+                const datesOfTour = tourDates.filter(
+                  (d) => String(d.tour_id) === String(t.id)
+                );
+                const activeDatesCount = datesOfTour.filter(
+                  (d) => d.is_active !== false
+                ).length;
+                const hasLodging = tourHasLodging(t);
+                const cardMedia = mediaList.find(
+                  (m) => String(m.id) === String(t.card_media_id)
+                );
+                const thumbUrl = cardMedia?.file_url || t.image_url || '';
+
+                return (
+                  <div
+                    key={t.id}
+                    className={`space-y-2.5 rounded-xl border p-3.5 text-xs transition ${
+                      String(tourForm.id) === String(t.id)
+                        ? 'border-blue-500 bg-blue-50/30'
+                        : 'border-slate-200 bg-white'
+                    }`}
+                  >
+                    <div className="flex items-start gap-3">
+                      {thumbUrl && (
+                        <img
+                          src={thumbUrl}
+                          alt={t.title}
+                          className="h-14 w-16 shrink-0 rounded-lg border border-slate-200 object-cover"
+                          style={{
+                            objectPosition: focalToObjectPosition(
+                              t.card_media_id ? mediaFocalPoints?.[String(t.card_media_id)] : 'center'
+                            ),
+                          }}
+                        />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                              t.is_active === false
+                                ? 'bg-slate-200 text-slate-600'
+                                : 'bg-emerald-100 text-emerald-800'
+                            }`}
+                          >
+                            {t.is_active === false ? 'Oculto' : 'Activo'}
+                          </span>
+                          {hasLodging && (
+                            <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[10px] font-bold text-indigo-800">
+                              Hospedaje
+                            </span>
+                          )}
+                          {priceInfo.hasMultiplePackages && (
+                            <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-800">
+                              {priceInfo.packages.length} paquetes
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-1 text-sm font-bold text-slate-900">{t.title}</p>
+                        <p className="text-slate-600">
+                          {priceInfo.hasMultiplePackages
+                            ? `Desde ${formatMXN(priceInfo.minNormalPrice)} hasta ${formatMXN(priceInfo.maxNormalPrice)}`
+                            : `Normal: ${formatMXN(priceInfo.minNormalPrice)} · Cliente: ${formatMXN(priceInfo.minClientPrice)}`}
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-slate-500">
+                          {activeDatesCount} fecha(s) activa(s) de {datesOfTour.length} configurada(s)
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-slate-100 pt-2">
+                      <button
+                        type="button"
+                        onClick={() => setViewingTourId(t.id)}
+                        className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-1 font-semibold text-blue-800 hover:bg-blue-100"
+                      >
+                        Ver
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleEditTourClick(t)}
+                        className="rounded-lg border border-slate-300 bg-white px-3 py-1 font-semibold text-slate-700 hover:bg-slate-50"
+                      >
+                        Editar
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleDeleteTour(t)}
+                        className="rounded-lg bg-rose-600 px-3 py-1 font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                      >
+                        Eliminar
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Vista 5: Imágenes y Boleto */}
+      {activeTab === 'media' && (
+        <div className="space-y-6">
+          {/* SECCIÓN 1: PLANTILLAS DE BOLETO / PASE DE ABORDAR */}
+          <div className="space-y-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4">
+              <div>
+                <span className="inline-block rounded-full bg-indigo-100 px-2.5 py-0.5 text-[11px] font-bold text-indigo-800">
+                  Sección 1 · Pase de abordar
+                </span>
+                <h3 className="mt-1 text-lg font-bold text-slate-900">
+                  Plantillas de Boleto y Vista Previa en Vivo
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Guarda varias plantillas (General, Conciertos, Playa, Navidad) y activa la que quieras usar hoy. Prueba cómo se ven los datos reales encima antes de activarla.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => handleSetActiveTicketTemplate('none', 'Diseño base limpio')}
+                className={`rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
+                  activeTicketTemplateId === 'none'
+                    ? 'border-blue-600 bg-blue-600 text-white'
+                    : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                {activeTicketTemplateId === 'none'
+                  ? '✓ Usando diseño base (sin fondo)'
+                  : 'Usar diseño base sin fondo'}
+              </button>
+            </div>
+
+            <div className="grid gap-5 lg:grid-cols-12">
+              {/* Formulario para subir nueva plantilla de boleto */}
+              <form
+                onSubmit={handleUploadTicketTemplate}
+                className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50 p-4 lg:col-span-5"
+              >
+                <div>
+                  <p className="text-xs font-extrabold uppercase tracking-wide text-slate-700">
+                    Subir nueva plantilla de boleto
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-slate-500">
+                    Recomendado: diseño horizontal limpio (ej. 1200×600 px) con buena zona de contraste para que tanto jóvenes como adultos mayores lean fácil el folio y la hora.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Nombre de la plantilla
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Ej. Boleto Conciertos / Boleto Playa 2026"
+                    value={ticketUploadForm.title}
+                    onChange={(e) =>
+                      setTicketUploadForm((p) => ({ ...p, title: e.target.value }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Archivo de diseño (PNG o JPG)
+                  </label>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={(e) =>
+                      setTicketUploadForm((p) => ({
+                        ...p,
+                        file: e.target.files?.[0] || null,
+                      }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
+                  />
+                  {ticketUploadForm.file && (
+                    <p className="mt-1 text-[11px] font-medium text-blue-700">
+                      Vista previa cargada a la derecha ({formatFileSize(ticketUploadForm.file.size)} · se optimizará automáticamente al subir).
+                    </p>
+                  )}
+                </div>
+
+                <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={ticketUploadForm.activateOnUpload}
+                    onChange={(e) =>
+                      setTicketUploadForm((p) => ({
+                        ...p,
+                        activateOnUpload: e.target.checked,
+                      }))
+                    }
+                  />
+                  Activar inmediatamente como plantilla oficial al subir
+                </label>
+
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="submit"
+                    disabled={busy || !ticketUploadForm.file}
+                    className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white hover:bg-blue-700 disabled:opacity-50"
+                  >
+                    {busy ? 'Subiendo...' : 'Subir plantilla de boleto'}
+                  </button>
+                  {ticketUploadForm.file && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTicketUploadForm({ title: '', file: null, activateOnUpload: true });
+                        setPreviewTemplateTarget('active');
+                      }}
+                      className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                    >
+                      Limpiar
+                    </button>
+                  )}
+                </div>
+              </form>
+
+              {/* Vista previa en vivo del boleto real */}
+              <div className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50 p-4 lg:col-span-7">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-extrabold uppercase tracking-wide text-slate-700">
+                      Vista previa en vivo del boleto real
+                    </p>
+                    <p className="text-[11px] font-semibold text-indigo-800">
+                      {previewTemplateInfo.label}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {tours.length > 0 && (
+                      <select
+                        value={previewSampleTourId || tours[0]?.id || ''}
+                        onChange={(e) => setPreviewSampleTourId(e.target.value)}
+                        className="max-w-[200px] rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700"
+                        title="Elige un tour para simular los textos del boleto"
+                      >
+                        {tours.map((t) => (
+                          <option key={t.id} value={t.id}>
+                            Simular: {t.title}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    {liveTicketPreviewUrl && (
+                      <a
+                        href={liveTicketPreviewUrl}
+                        download="Boleto-Prueba-Tours-Tehuacan.png"
+                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                      >
+                        Descargar prueba (PNG)
+                      </a>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex min-h-[190px] items-center justify-center rounded-xl border border-slate-200 bg-white p-3">
+                  {generatingTicketPreview ? (
+                    <p className="text-xs font-semibold text-slate-500">
+                      Generando vista previa del boleto...
+                    </p>
+                  ) : liveTicketPreviewUrl ? (
+                    <img
+                      src={liveTicketPreviewUrl}
+                      alt="Vista previa de boleto"
+                      className="max-h-72 w-auto max-w-full rounded-lg border border-slate-200 shadow-sm"
+                    />
+                  ) : (
+                    <p className="text-xs text-slate-500">
+                      No se pudo generar la vista previa con esta imagen.
+                    </p>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Lista de plantillas de boleto guardadas */}
+            <div className="space-y-2.5">
+              <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                Plantillas guardadas ({ticketTemplates.length})
+              </h4>
+
+              {ticketTemplates.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-4 text-xs text-slate-500">
+                  Aún no has subido plantillas personalizadas. Mientras tanto, tus clientes reciben el diseño base limpio que ves arriba.
+                </div>
+              ) : (
+                <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                  {ticketTemplates.map((m) => {
+                    const isActiveTpl =
+                      effectiveActiveTicketTemplate &&
+                      String(effectiveActiveTicketTemplate.id) === String(m.id);
+                    const isPreviewing = String(previewTemplateTarget) === String(m.id);
+                    return (
+                      <div
+                        key={m.id}
+                        className={`space-y-2.5 rounded-xl border-2 p-3 text-xs transition ${
+                          isActiveTpl
+                            ? 'border-emerald-500 bg-emerald-50/30 shadow-sm'
+                            : 'border-slate-200 bg-white'
+                        }`}
+                      >
+                        {m.file_url && (
+                          <img
+                            src={m.file_url}
+                            alt={m.title || 'Plantilla de boleto'}
+                            className="h-32 w-full rounded-lg border border-slate-200 bg-slate-50 object-contain"
+                          />
+                        )}
+
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <p className="font-bold text-slate-900">{m.title || 'Sin título'}</p>
+                          {isActiveTpl ? (
+                            <span className="rounded-full bg-emerald-600 px-2.5 py-0.5 text-[10px] font-bold text-white">
+                              ✓ Activa ahora
+                            </span>
+                          ) : (
+                            <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-600">
+                              Guardada
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap gap-1.5">
+                          {!isActiveTpl && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleSetActiveTicketTemplate(m.id, m.title)}
+                              className="rounded-lg bg-emerald-600 px-2.5 py-1 font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                            >
+                              Usar como activa
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setPreviewTemplateTarget(m.id)}
+                            className={`rounded-lg border px-2.5 py-1 font-semibold transition ${
+                              isPreviewing
+                                ? 'border-indigo-500 bg-indigo-50 text-indigo-800'
+                                : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                            }`}
+                          >
+                            Probar en boleto
+                          </button>
+                          {m.file_url && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPreviewModal({
+                                  url: m.file_url,
+                                  title: `Plantilla de boleto · ${m.title || 'Sin título'}`,
+                                });
+                                setPreviewZoom(1);
+                              }}
+                              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-semibold text-slate-700 hover:bg-slate-50"
+                            >
+                              Ver
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="flex gap-1.5 border-t border-slate-100 pt-2">
+                          <input
+                            type="text"
+                            placeholder="Nuevo nombre"
+                            value={renameMap[m.id] ?? ''}
+                            onChange={(e) =>
+                              setRenameMap((prev) => ({ ...prev, [m.id]: e.target.value }))
+                            }
+                            className="w-full rounded-lg border border-slate-300 px-2 py-1"
+                          />
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleRenameMedia(m.id)}
+                            className="rounded-lg border border-slate-300 px-2.5 py-1 font-semibold hover:bg-slate-50"
+                          >
+                            Renombrar
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleDeleteMedia(m)}
+                            className="rounded-lg bg-rose-600 px-2.5 py-1 font-semibold text-white hover:bg-rose-700"
+                          >
+                            Eliminar
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* SECCIÓN 2: GALERÍA DE FOTOS PARA TARJETAS DE VIAJE */}
+          <div className="space-y-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div className="border-b border-slate-100 pb-4">
+              <span className="inline-block rounded-full bg-blue-100 px-2.5 py-0.5 text-[11px] font-bold text-blue-800">
+                Sección 2 · Catálogo de viajes
+              </span>
+              <h3 className="mt-1 text-lg font-bold text-slate-900">
+                Galería de Fotos para Tours
+              </h3>
+              <p className="text-xs text-slate-500">
+                Las fotos se comprimen automáticamente al subir para cargar rápido en celulares. Te recomendamos subir fotografías limpias del destino sin letra pequeña y <strong>arrastrar directamente sobre la imagen</strong> para acomodar el encuadre con exactitud.
+              </p>
+            </div>
+
+            {/* Formulario para subir foto de tour + vista previa arrastrable */}
+            <form
+              onSubmit={handleUploadTourCardImage}
+              className="grid gap-4 rounded-2xl border border-slate-200 bg-slate-50 p-4 lg:grid-cols-12"
+            >
+              <div className="flex flex-col justify-between space-y-3 lg:col-span-7">
+                <div className="space-y-3">
+                  <p className="text-xs font-extrabold uppercase tracking-wide text-slate-700">
+                    Subir nueva foto de viaje
+                  </p>
+
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700">
+                        Título de la foto
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Ej. Veracruz Playa Chachalacas"
+                        value={cardUploadForm.title}
+                        onChange={(e) =>
+                          setCardUploadForm((p) => ({ ...p, title: e.target.value }))
+                        }
+                        className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700">
+                        Archivo de imagen (compresión automática)
+                      </label>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        onChange={(e) =>
+                          setCardUploadForm((p) => ({
+                            ...p,
+                            file: e.target.files?.[0] || null,
+                            focalPoint: { x: 50, y: 50 },
+                          }))
+                        }
+                        className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <p className="text-[11px] text-slate-500">
+                    {cardUploadLocalUrl
+                      ? 'Arrastra la foto en la vista previa de la derecha hasta dejarla exactamente donde la quieres.'
+                      : 'Al elegir una foto podrás arrastrarla en la previsualización para ajustar su encuadre.'}
+                  </p>
+
+                  <button
+                    type="submit"
+                    disabled={busy || !cardUploadForm.file}
+                    className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white hover:bg-blue-700 disabled:opacity-50"
+                  >
+                    {busy ? 'Optimizando y subiendo...' : 'Subir foto a galería'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-1.5 lg:col-span-5">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                    Vista previa del recorte en tarjeta
+                  </p>
+                  {cardUploadLocalUrl && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCardUploadForm((p) => ({ ...p, focalPoint: { x: 50, y: 50 } }))
+                      }
+                      className="rounded-lg border border-slate-300 bg-white px-2 py-0.5 text-[10px] font-semibold text-slate-700 hover:bg-slate-100"
+                    >
+                      Centrar
+                    </button>
+                  )}
+                </div>
+                {cardUploadLocalUrl ? (
+                  <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+                    <DraggableCropPreview
+                      src={cardUploadLocalUrl}
+                      alt="Vista previa de tarjeta"
+                      focal={cardUploadForm.focalPoint}
+                      heightClass="h-44"
+                      onChange={(nextFocal) =>
+                        setCardUploadForm((p) => ({ ...p, focalPoint: nextFocal }))
+                      }
+                    />
+                    <div className="flex items-center justify-between px-3 py-1.5 text-[11px] text-slate-600">
+                      <span className="truncate font-semibold">
+                        {cardUploadForm.title.trim() || cardUploadForm.file?.name}
+                      </span>
+                      <span className="shrink-0 font-mono text-[10px]">
+                        {formatFileSize(cardUploadForm.file?.size)}
+                      </span>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex h-44 items-center justify-center rounded-xl border-2 border-dashed border-slate-300 bg-white p-4 text-center text-xs text-slate-400">
+                    Selecciona una foto para arrastrarla y acomodar exactamente cómo se verá en la tarjeta del viaje.
+                  </div>
+                )}
+              </div>
+            </form>
+
+            {/* Cuadrícula de fotos guardadas */}
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                  Fotos en galería ({tourCardImages.length})
+                </h4>
+                {tourCardImages.length > 0 && (
+                  <span className="text-[11px] text-slate-500">
+                    Arrastra directamente cualquier foto para ajustar su encuadre (se guarda al soltar).
+                  </span>
+                )}
+              </div>
+
+              {tourCardImages.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-4 text-xs text-slate-500">
+                  Aún no hay fotos cargadas para tarjetas de viaje.
+                </div>
+              ) : (
+                <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                  {tourCardImages.map((m) => {
+                    const idKey = String(m.id);
+                    const savedFocal = normalizeFocalPoint(mediaFocalPoints?.[idKey]);
+                    const currentFocal = draftFocalMap[idKey] || savedFocal;
+                    const usedBy = toursUsingMediaById[idKey] || [];
+                    const isCentered = currentFocal.x === 50 && currentFocal.y === 50;
+                    return (
+                      <div
+                        key={m.id}
+                        className="flex flex-col space-y-2.5 rounded-xl border border-slate-200 bg-white p-3 text-xs shadow-sm"
+                      >
+                        {m.file_url && (
+                          <div className="overflow-hidden rounded-lg border border-slate-200">
+                            <DraggableCropPreview
+                              src={m.file_url}
+                              alt={m.title || 'Foto de viaje'}
+                              focal={currentFocal}
+                              heightClass="h-44"
+                              onChange={(nextFocal) =>
+                                setDraftFocalMap((prev) => ({ ...prev, [idKey]: nextFocal }))
+                              }
+                              onCommit={(finalFocal) =>
+                                handleSetMediaFocalPoint(m.id, finalFocal)
+                              }
+                            >
+                              <button
+                                type="button"
+                                onPointerDown={(e) => e.stopPropagation()}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setPreviewModal({
+                                    url: m.file_url,
+                                    title: `Foto · ${m.title || 'Sin título'}`,
+                                  });
+                                  setPreviewZoom(1);
+                                }}
+                                className="rounded-lg bg-slate-900/75 px-2 py-1 text-[10px] font-semibold text-white hover:bg-slate-900"
+                                style={{ position: 'absolute', right: '8px', bottom: '8px', cursor: 'pointer' }}
+                              >
+                                Ver completa
+                              </button>
+                            </DraggableCropPreview>
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <p className="font-bold text-slate-900">{m.title || 'Sin título'}</p>
+                          {usedBy.length > 0 ? (
+                            <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                              En uso ({usedBy.length})
+                            </span>
+                          ) : (
+                            <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-500">
+                              Sin asignar
+                            </span>
+                          )}
+                        </div>
+
+                        {usedBy.length > 0 && (
+                          <p className="rounded-lg bg-emerald-50/70 px-2.5 py-1 text-[11px] text-emerald-900">
+                            <strong>Usada en:</strong> {usedBy.map((t) => t.title).join(', ')}
+                          </p>
+                        )}
+
+                        {/* Estado actual del encuadre arrastrable + botón rápido para centrar */}
+                        <div className="flex items-center justify-between gap-2 rounded-lg bg-slate-50 px-2.5 py-1.5">
+                          <span className="text-[11px] text-slate-600">
+                            Posición:{' '}
+                            <strong className="font-mono text-slate-800">
+                              {currentFocal.x}% · {currentFocal.y}%
+                            </strong>
+                          </span>
+                          <button
+                            type="button"
+                            disabled={isCentered}
+                            onClick={() => handleSetMediaFocalPoint(m.id, { x: 50, y: 50 })}
+                            className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-40"
+                          >
+                            Centrar
+                          </button>
+                        </div>
+
+                        <div className="mt-auto flex gap-1.5 border-t border-slate-100 pt-2">
+                          <input
+                            type="text"
+                            placeholder="Nuevo nombre"
+                            value={renameMap[m.id] ?? ''}
+                            onChange={(e) =>
+                              setRenameMap((prev) => ({ ...prev, [m.id]: e.target.value }))
+                            }
+                            className="w-full rounded-lg border border-slate-300 px-2 py-1"
+                          />
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleRenameMedia(m.id)}
+                            className="rounded-lg border border-slate-300 px-2.5 py-1 font-semibold hover:bg-slate-50"
+                          >
+                            Renombrar
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleDeleteMedia(m)}
+                            className="rounded-lg bg-rose-600 px-2.5 py-1 font-semibold text-white hover:bg-rose-700"
+                          >
+                            Eliminar
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Vista 6: Códigos de Viajero */}
+      {activeTab === 'promos' && (
+        <div
+          style={
+            isMobile
+              ? { display: 'flex', flexDirection: 'column', gap: '20px' }
+              : {
+                  display: 'grid',
+                  gridTemplateColumns: 'minmax(0, 5fr) minmax(0, 7fr)',
+                  gap: '20px',
+                  alignItems: 'start',
+                }
+          }
+        >
+          {/* Formulario crear / editar código */}
+          <form
+            onSubmit={handlePromoSubmit}
+            className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">
+                  {promoForm.id ? 'Editar código de viajero' : 'Crear código de viajero'}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Configura beneficio, vigencia, límite de lugares o restricción por viaje.
+                </p>
+              </div>
+              {promoForm.id && (
+                <button
+                  type="button"
+                  onClick={() => setPromoForm(createEmptyPromoForm())}
+                  className="rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  + Nuevo
+                </button>
+              )}
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-bold text-slate-700">
+                  Código (sin espacios) *
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="Ej. CLIENTE26, NAVIDAD, PROMO100"
+                  value={promoForm.code}
+                  onChange={(e) =>
+                    setPromoForm((p) => ({
+                      ...p,
+                      code: e.target.value.toUpperCase().replace(/\s+/g, ''),
+                    }))
+                  }
+                  className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 font-mono text-sm font-bold uppercase"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700">
+                  Descripción o nota interna (opcional)
+                </label>
+                <input
+                  type="text"
+                  placeholder="Ej. Viajeros frecuentes / Promo Facebook diciembre"
+                  value={promoForm.description}
+                  onChange={(e) =>
+                    setPromoForm((p) => ({ ...p, description: e.target.value }))
+                  }
+                  className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700">
+                  Tipo de beneficio
+                </label>
+                <select
+                  value={promoForm.benefit_type}
+                  onChange={(e) =>
+                    setPromoForm((p) => ({ ...p, benefit_type: e.target.value }))
+                  }
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+                >
+                  {PROMO_BENEFIT_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {(promoForm.benefit_type === 'fixed_discount' ||
+                promoForm.benefit_type === 'client_plus_discount') && (
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3">
+                  <label className="block text-xs font-bold text-emerald-950">
+                    Descuento fijo por asiento ($) *
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="1"
+                    required
+                    placeholder="Ej. 100"
+                    value={promoForm.discount_amount}
+                    onChange={(e) =>
+                      setPromoForm((p) => ({ ...p, discount_amount: e.target.value }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-emerald-300 bg-white px-3 py-2 text-sm font-bold"
+                  />
+                  <p className="mt-1 text-[11px] text-emerald-800">
+                    Se descontará automáticamente por cada asiento pagado (adulto o niño con asiento).
+                  </p>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700">
+                  Válido para viaje
+                </label>
+                <select
+                  value={promoForm.tour_id}
+                  onChange={(e) =>
+                    setPromoForm((p) => ({ ...p, tour_id: e.target.value }))
+                  }
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+                >
+                  <option value="">Todos los viajes disponibles</option>
+                  {tours.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      Solo: {t.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700">
+                    Fecha límite (opcional)
+                  </label>
+                  <input
+                    type="date"
+                    value={promoForm.expires_at}
+                    onChange={(e) =>
+                      setPromoForm((p) => ({ ...p, expires_at: e.target.value }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                  />
+                  <p className="mt-0.5 text-[10px] text-slate-500">
+                    Déjalo vacío si no vence.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700">
+                    Límite de lugares (opcional)
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    placeholder="Sin límite"
+                    value={promoForm.max_uses}
+                    onChange={(e) =>
+                      setPromoForm((p) => ({ ...p, max_uses: e.target.value }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                  />
+                  <p className="mt-0.5 text-[10px] text-slate-500">
+                    Ej. 10 para los primeros 10 asientos.
+                  </p>
+                </div>
+              </div>
+
+              <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={promoForm.is_active !== false}
+                  onChange={(e) =>
+                    setPromoForm((p) => ({ ...p, is_active: e.target.checked }))
+                  }
+                />
+                Código activo inmediatamente
+              </label>
+            </div>
+
+            <div className="flex flex-wrap gap-2 pt-1">
+              <button
+                type="submit"
+                disabled={busy}
+                className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                {busy
+                  ? 'Guardando...'
+                  : promoForm.id
+                  ? 'Actualizar código'
+                  : 'Guardar código'}
+              </button>
+              {promoForm.id && (
+                <button
+                  type="button"
+                  onClick={() => setPromoForm(createEmptyPromoForm())}
+                  className="rounded-xl border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Cancelar
+                </button>
+              )}
+            </div>
+          </form>
+
+          {/* Listado de códigos con estadísticas, pausa y enlace mágico */}
+          <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                  Códigos registrados ({promoCodes.length})
+                </h4>
+                <p className="text-[11px] text-slate-500">
+                  Usa <strong>Copiar enlace mágico</strong> para enviarlo por WhatsApp: al abrirlo, el código se aplica solo sin que el cliente tenga que escribirlo.
+                </p>
+              </div>
+            </div>
+
+            {promoCodes.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-5 text-xs text-slate-500">
+                Aún no tienes códigos registrados en la base de datos. Crea tu primer código a la izquierda.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {promoCodes.map((rawPc) => {
+                  const pc = normalizePromoCode(rawPc);
+                  if (!pc) return null;
+                  const info = getPromoCodeStatus(pc, reservations);
+                  const restrictedTour = pc.tour_id
+                    ? tours.find((t) => String(t.id) === String(pc.tour_id))
+                    : null;
+                  const magicUrl = buildPromoMagicLink(pc);
+
+                  const statusStyles = {
+                    active: 'bg-emerald-100 text-emerald-800',
+                    paused: 'bg-slate-200 text-slate-700',
+                    expired: 'bg-amber-100 text-amber-800',
+                    exhausted: 'bg-rose-100 text-rose-800',
+                  };
+
+                  return (
+                    <div
+                      key={pc.id || pc.code}
+                      className={`space-y-2.5 rounded-xl border p-4 text-xs transition ${
+                        String(promoForm.id) === String(pc.id)
+                          ? 'border-blue-500 bg-blue-50/30'
+                          : info.status === 'active'
+                          ? 'border-slate-200 bg-white'
+                          : 'border-slate-200 bg-slate-50/70'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="rounded-md bg-slate-900 px-2.5 py-0.5 font-mono text-sm font-extrabold text-white">
+                              {pc.code}
+                            </span>
+                            <span
+                              className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
+                                statusStyles[info.status] || statusStyles.paused
+                              }`}
+                            >
+                              {info.label}
+                            </span>
+                            <span className="rounded-full bg-blue-100 px-2.5 py-0.5 text-[10px] font-bold text-blue-900">
+                              {formatPromoBenefitLabel(pc)}
+                            </span>
+                          </div>
+                          {pc.description && (
+                            <p className="mt-1 text-slate-600">{pc.description}</p>
+                          )}
+                        </div>
+
+                        <div className="text-right">
+                          <p className="font-bold text-slate-900">
+                            {info.stats.reservationCount} reserva{info.stats.reservationCount === 1 ? '' : 's'} ·{' '}
+                            {info.stats.seatCount} lugar{info.stats.seatCount === 1 ? '' : 'es'}
+                          </p>
+                          {pc.max_uses !== null && (
+                            <p className="text-[11px] font-semibold text-indigo-800">
+                              Cupo promo: {info.stats.seatCount} / {pc.max_uses} (quedan {info.remainingSeats})
+                            </p>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600">
+                        <span className="rounded-lg bg-slate-100 px-2 py-0.5 font-medium">
+                          Viaje:{' '}
+                          <strong>
+                            {restrictedTour
+                              ? restrictedTour.title
+                              : pc.tour_id
+                              ? 'Tour eliminado'
+                              : 'Todos los viajes'}
+                          </strong>
+                        </span>
+                        <span className="rounded-lg bg-slate-100 px-2 py-0.5 font-medium">
+                          Vigencia:{' '}
+                          <strong>{pc.expires_at ? `Hasta ${pc.expires_at}` : 'Sin vencimiento'}</strong>
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              copyQuickText(pc.code, `promo-code-${pc.id}`, 'Código')
+                            }
+                            className="rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition"
+                            style={{
+                              cursor: 'pointer',
+                              backgroundColor:
+                                copiedKey === `promo-code-${pc.id}` ? '#059669' : '#f8fafc',
+                              borderColor:
+                                copiedKey === `promo-code-${pc.id}` ? '#059669' : '#cbd5e1',
+                              color:
+                                copiedKey === `promo-code-${pc.id}` ? '#ffffff' : '#334155',
+                            }}
+                          >
+                            {copiedKey === `promo-code-${pc.id}` ? '✓ Código copiado' : 'Copiar código'}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              copyQuickText(magicUrl, `promo-link-${pc.id}`, 'Enlace mágico')
+                            }
+                            className="rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition"
+                            style={{
+                              cursor: 'pointer',
+                              backgroundColor:
+                                copiedKey === `promo-link-${pc.id}` ? '#059669' : '#eff6ff',
+                              borderColor:
+                                copiedKey === `promo-link-${pc.id}` ? '#059669' : '#93c5fd',
+                              color:
+                                copiedKey === `promo-link-${pc.id}` ? '#ffffff' : '#1d4ed8',
+                            }}
+                            title={magicUrl}
+                          >
+                            {copiedKey === `promo-link-${pc.id}`
+                              ? '✓ Enlace copiado'
+                              : 'Copiar enlace mágico'}
+                          </button>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleTogglePromoActive(pc)}
+                            className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold text-white transition disabled:opacity-50 ${
+                              pc.is_active === false
+                                ? 'bg-emerald-600 hover:bg-emerald-700'
+                                : 'bg-amber-600 hover:bg-amber-700'
+                            }`}
+                          >
+                            {pc.is_active === false ? 'Activar' : 'Pausar'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleEditPromoClick(pc)}
+                            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                          >
+                            Editar
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleDeletePromo(pc)}
+                            className="rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                          >
+                            Eliminar
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Vista completa en pantalla móvil para la reservación seleccionada */}
+      {isMobile && mobileDetailOpen && mobileSelectedReservation && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 45,
+            backgroundColor: '#f1f5f9',
+            overflowY: 'auto',
+            WebkitOverflowScrolling: 'touch',
+          }}
+        >
+          <div
+            style={{
+              position: 'sticky',
+              top: 0,
+              zIndex: 10,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '12px',
+              backgroundColor: '#ffffff',
+              borderBottom: '1px solid #e2e8f0',
+              padding: '12px 16px',
+              boxShadow: '0 1px 2px rgba(15, 23, 42, 0.06)',
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => setMobileDetailOpen(false)}
+              className="rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-bold text-white"
+            >
+              ← Volver a la lista
+            </button>
+            <div className="min-w-0 text-right">
+              <p className="font-mono text-xs font-bold text-slate-900">
+                {mobileSelectedReservation.folio || mobileSelectedReservation.id}
+              </p>
+              <p className="truncate text-[11px] text-slate-500">
+                {mobileSelectedReservation.holder_name || 'Reservación'}
+              </p>
+            </div>
+          </div>
+
+          <div className="mx-auto max-w-2xl space-y-4 p-3 pb-10">
+            {renderApprovedNoticeCard()}
+            {feedback && (
+              <div className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm font-medium text-blue-900">
+                {feedback}
+              </div>
+            )}
+            {errorMsg && (
+              <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm font-medium text-rose-800">
+                {errorMsg}
+              </div>
+            )}
+            {renderReservationDetail(mobileSelectedReservation)}
+          </div>
+        </div>
+      )}
+
+      {/* Modal para Ver detalle completo de un Tour */}
+      {viewingTour && (() => {
+        const viewPackages = normalizeTourPackages(viewingTour);
+        const viewDates = tourDates.filter(
+          (d) => String(d.tour_id) === String(viewingTour.id)
+        );
+        const viewHasLodging = tourHasLodging(viewingTour);
+        const viewIncs = Array.isArray(viewingTour.inclusions)
+          ? viewingTour.inclusions
+          : [];
+        const viewMedia = mediaList.find(
+          (m) => String(m.id) === String(viewingTour.card_media_id)
+        );
+        const viewImg = viewMedia?.file_url || viewingTour.image_url || '';
+
+        return (
+          <div
+            onClick={() => setViewingTourId(null)}
+            style={{
+              position: 'fixed',
+              inset: 0,
+              zIndex: 55,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              backgroundColor: 'rgba(15, 23, 42, 0.65)',
+              padding: '16px',
+            }}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-2xl space-y-4 rounded-2xl bg-white p-6 shadow-xl"
+              style={{ maxHeight: '90vh', overflowY: 'auto' }}
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-3">
+                <div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span
+                      className={`rounded-full px-2.5 py-0.5 font-bold ${
+                        viewingTour.is_active === false
+                          ? 'bg-slate-200 text-slate-700'
+                          : 'bg-emerald-100 text-emerald-800'
+                      }`}
+                    >
+                      {viewingTour.is_active === false ? 'Oculto en catálogo' : 'Activo en catálogo'}
+                    </span>
+                    {viewHasLodging && (
+                      <span className="rounded-full bg-indigo-100 px-2.5 py-0.5 font-bold text-indigo-800">
+                        Incluye hospedaje
+                      </span>
+                    )}
+                  </div>
+                  <h3 className="mt-1 text-lg font-bold text-slate-900">
+                    {viewingTour.title}
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setViewingTourId(null)}
+                  className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white"
+                >
+                  Cerrar
+                </button>
+              </div>
+
+              {viewImg && (
+                <img
+                  src={viewImg}
+                  alt={viewingTour.title}
+                  className="h-44 w-full rounded-xl object-cover"
+                  style={{
+                    objectPosition: focalToObjectPosition(
+                      viewingTour.card_media_id
+                        ? mediaFocalPoints?.[String(viewingTour.card_media_id)]
+                        : null
+                    ),
+                  }}
+                />
+              )}
+
+              {viewingTour.description && (
+                <p className="text-sm text-slate-700">{viewingTour.description}</p>
+              )}
+
+              {viewIncs.length > 0 && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs">
+                  <p className="font-bold uppercase text-slate-600">Qué incluye</p>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {viewIncs.map((inc, idx) => (
+                      <span
+                        key={idx}
+                        className="rounded-full border border-slate-200 bg-white px-2.5 py-1 font-semibold text-slate-800"
+                      >
+                        ✓ {inc}
+                      </span>
+                    ))}
+                  </div>
+                  {viewHasLodging && (
+                    <p className="mt-2 font-semibold text-indigo-900">
+                      Costo de hospedaje por persona: {formatMXN(viewingTour.lodging_cost_per_person || 0)} (se descuenta del precio normal para menores de 10 años). Máximo 4 personas por habitación privada.
+                    </p>
+                  )}
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <p className="text-xs font-bold uppercase text-slate-600">
+                  Paquetes y tarifas ({viewPackages.length})
+                </p>
+                <div className="space-y-2">
+                  {viewPackages.map((p) => {
+                    const pkgLodging = viewHasLodging && p.includes_lodging !== false;
+                    const childP = calculateChildUnitPrice({
+                      normalPrice: p.normal_price,
+                      clientPrice: p.client_price,
+                      hasLodging: pkgLodging,
+                      lodgingCostPerPerson: viewingTour.lodging_cost_per_person,
+                    });
+                    return (
+                      <div
+                        key={p.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-bold text-slate-900">{p.name}</span>
+                          {viewHasLodging && (
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                                pkgLodging
+                                  ? 'bg-indigo-100 text-indigo-800'
+                                  : 'bg-slate-200 text-slate-700'
+                              }`}
+                            >
+                              {pkgLodging ? 'Con hospedaje' : 'Sin hospedaje'}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap gap-3 text-slate-700">
+                          <span>Normal: <strong>{formatMXN(p.normal_price)}</strong></span>
+                          <span>Cliente: <strong>{formatMXN(p.client_price)}</strong></span>
+                          <span>Niño (≤10): <strong>{formatMXN(childP)}</strong></span>
+                          <span>Anticipo: <strong>{formatMXN(p.min_deposit_per_seat)}</strong></span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <p className="text-xs font-bold uppercase text-slate-600">
+                  Fechas y cupo ({viewDates.length})
+                </p>
+                {viewDates.length === 0 ? (
+                  <p className="text-xs text-slate-500">Sin fechas configuradas.</p>
+                ) : (
+                  <div className="space-y-2">
+                    {viewDates.map((d) => {
+                      const cap = getDateCapacityInfo(d, reservations);
+                      return (
+                        <div
+                          key={d.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 px-3.5 py-2 text-xs"
+                        >
+                          <div>
+                            <p className="font-bold text-slate-900">
+                              {d.departure_date} · {d.departure_time || 'Hora por definir'}
+                            </p>
+                            <p className="text-[11px] text-slate-500">
+                              {d.departure_place || 'Lugar de salida por definir'}
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="rounded-full bg-blue-50 px-2.5 py-0.5 font-bold text-blue-900">
+                              Ocupados: {cap.occupiedSeats} / {cap.totalSeats || '∞'}
+                            </span>
+                            {cap.hasLimit && (
+                              <span
+                                className={`rounded-full px-2.5 py-0.5 font-bold ${
+                                  cap.isSoldOut
+                                    ? 'bg-rose-100 text-rose-800'
+                                    : 'bg-emerald-100 text-emerald-800'
+                                }`}
+                              >
+                                {cap.isSoldOut ? 'Agotado' : `Disponibles: ${cap.availableSeats}`}
+                              </span>
+                            )}
+                            <span
+                              className={`rounded-full px-2 py-0.5 font-bold ${
+                                d.is_active === false
+                                  ? 'bg-slate-200 text-slate-600'
+                                  : 'bg-emerald-100 text-emerald-800'
+                              }`}
+                            >
+                              {d.is_active === false ? 'Inactiva' : 'Activa'}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2 border-t border-slate-100 pt-3">
+                <button
+                  type="button"
+                  onClick={() => handleEditTourClick(viewingTour)}
+                  className="rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-700"
+                >
+                  Editar este tour
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewingTourId(null)}
+                  className="rounded-lg border border-slate-300 px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Cerrar
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Modal de información completa desde Tabla para Excel */}
+      {excelDetailRes && (
+        <div
+          onClick={() => setExcelDetailId(null)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 50,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            backgroundColor: 'rgba(15, 23, 42, 0.65)',
+            padding: '16px',
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-2xl space-y-4 rounded-2xl bg-white p-6 shadow-xl"
+            style={{ maxHeight: '90vh', overflowY: 'auto' }}
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-3">
+              <div>
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="rounded bg-slate-900 px-2 py-0.5 font-mono font-bold text-white">
+                    {excelDetailRes.folio || excelDetailRes.id}
+                  </span>
+                  <span
+                    className={`rounded-full px-2.5 py-0.5 font-semibold ${
+                      excelDetailRes.computedStatus === 'Liquidada'
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : excelDetailRes.computedStatus === 'Saldo a favor'
+                        ? 'bg-sky-100 text-sky-800'
+                        : 'bg-amber-100 text-amber-800'
+                    }`}
+                  >
+                    {excelDetailRes.computedStatus}
+                  </span>
+                </div>
+                <h3 className="mt-1 text-lg font-bold text-slate-900">
+                  {excelDetailRes.holder_name || 'Sin nombre'}
+                </h3>
+                <p className="text-xs text-slate-600">
+                  {excelDetailRes.tourTitle}
+                  {excelDetailRes.departureDate ? ` · ${excelDetailRes.departureDate}` : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setExcelDetailId(null)}
+                className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
+              >
+                Cerrar
+              </button>
+            </div>
+
+            <div className="grid gap-2.5 text-xs sm:grid-cols-2">
+              {[
+                { key: 'folio', label: 'Folio', display: excelDetailRes.folio || '—', copy: excelDetailRes.folio || '' },
+                { key: 'tour', label: 'Tour', display: excelDetailRes.tourTitle, copy: excelDetailRes.tourTitle },
+                { key: 'date', label: 'Fecha de salida', display: excelDetailRes.departureDate || '—', copy: excelDetailRes.departureDate || '' },
+                { key: 'holder', label: 'Titular', display: excelDetailRes.holder_name || '—', copy: excelDetailRes.holder_name || '' },
+                { key: 'curp', label: 'CURP', display: excelDetailRes.curp || '—', copy: excelDetailRes.curp || '' },
+                { key: 'phone', label: 'Teléfono / WhatsApp', display: excelDetailRes.phone || '—', copy: excelDetailRes.phone || '' },
+                { key: 'email', label: 'Correo', display: excelDetailRes.email || '—', copy: excelDetailRes.email || '' },
+                { key: 'emergency', label: 'Contacto de emergencia', display: excelDetailRes.emergency_contact || '—', copy: excelDetailRes.emergency_contact || '' },
+                {
+                  key: 'seats',
+                  label: 'Asientos',
+                  display: `${excelDetailRes.totalSeats} (${excelDetailRes.adult_seats ?? excelDetailRes.totalSeats} adulto(s), ${excelDetailRes.child_seats ?? 0} niño(s), ${excelDetailRes.lap_infants ?? 0} en piernas)`,
+                  copy: String(excelDetailRes.totalSeats),
+                },
+                { key: 'promo', label: 'Código de viajero', display: excelDetailRes.promo_code_used || 'Ninguno', copy: excelDetailRes.promo_code_used || '' },
+              ].map((item) => (
+                <div
+                  key={item.key}
+                  className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2"
+                >
+                  <div className="min-w-0">
+                    <p className="text-[10px] font-bold uppercase tracking-wide text-slate-500">
+                      {item.label}
+                    </p>
+                    <p className="break-words font-semibold text-slate-900">{item.display}</p>
+                  </div>
+                  {item.copy && renderCopyButton(item.copy, `modal-${excelDetailRes.id}-${item.key}`, item.label)}
+                </div>
+              ))}
+
+              {Array.isArray(excelDetailRes.package_selections) &&
+                excelDetailRes.package_selections.length > 0 && (
+                  <div className="flex items-start justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 sm:col-span-2">
+                    <div className="min-w-0">
+                      <p className="text-[10px] font-bold uppercase tracking-wide text-slate-500">
+                        Paquetes seleccionados
+                      </p>
+                      <p className="break-words font-semibold text-slate-900">
+                        {formatPackageSelectionsSummary(excelDetailRes.package_selections)}
+                      </p>
+                    </div>
+                    {renderCopyButton(
+                      formatPackageSelectionsSummary(excelDetailRes.package_selections),
+                      `modal-${excelDetailRes.id}-pkgs`,
+                      'Paquetes'
+                    )}
+                  </div>
+                )}
+
+              {(excelDetailRes.room_summary ||
+                (Array.isArray(excelDetailRes.room_arrangement) &&
+                  excelDetailRes.room_arrangement.length > 0)) && (
+                <div className="flex items-start justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/70 px-3 py-2 sm:col-span-2">
+                  <div className="min-w-0">
+                    <p className="text-[10px] font-bold uppercase tracking-wide text-indigo-700">
+                      Acomodo de habitaciones
+                    </p>
+                    <p className="break-words font-semibold text-indigo-950">
+                      {excelDetailRes.room_summary ||
+                        formatRoomArrangementSummary(excelDetailRes.room_arrangement)}
+                    </p>
+                  </div>
+                  {renderCopyButton(
+                    excelDetailRes.room_summary ||
+                      formatRoomArrangementSummary(excelDetailRes.room_arrangement),
+                    `modal-${excelDetailRes.id}-rooms`,
+                    'Habitaciones'
+                  )}
+                </div>
+              )}
+
+              <div className="flex items-start justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 sm:col-span-2">
+                <div className="min-w-0">
+                  <p className="text-[10px] font-bold uppercase tracking-wide text-slate-500">
+                    Nombres de asistentes
+                  </p>
+                  <p className="break-words font-semibold text-slate-900">
+                    {excelDetailRes.attendeesText || '—'}
+                  </p>
+                </div>
+                {excelDetailRes.attendeesText &&
+                  renderCopyButton(
+                    excelDetailRes.attendeesText,
+                    `modal-${excelDetailRes.id}-attendees`,
+                    'Asistentes'
+                  )}
+              </div>
+            </div>
+
+            <div className="grid gap-2.5 rounded-xl border border-slate-200 bg-blue-50/40 p-3 text-xs sm:grid-cols-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <p className="text-[10px] font-bold uppercase text-slate-500">Total</p>
+                  <p className="text-sm font-extrabold text-slate-900">
+                    {formatMXN(excelDetailRes.finalTotal)}
+                  </p>
+                </div>
+                {renderCopyButton(
+                  formatExcelNumber(excelDetailRes.finalTotal),
+                  `modal-${excelDetailRes.id}-total`,
+                  'Total'
+                )}
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <p className="text-[10px] font-bold uppercase text-slate-500">Abonado</p>
+                  <p className="text-sm font-extrabold text-emerald-700">
+                    {formatMXN(excelDetailRes.effectivePaid)}
+                  </p>
+                </div>
+                {renderCopyButton(
+                  formatExcelNumber(excelDetailRes.effectivePaid),
+                  `modal-${excelDetailRes.id}-paid`,
+                  'Abonado'
+                )}
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <p className="text-[10px] font-bold uppercase text-slate-500">
+                    Pendiente por liquidar
+                  </p>
+                  <p className="text-sm font-extrabold text-amber-700">
+                    {formatMXN(excelDetailRes.remaining)}
+                  </p>
+                </div>
+                {renderCopyButton(
+                  formatExcelNumber(excelDetailRes.remaining),
+                  `modal-${excelDetailRes.id}-rem`,
+                  'Pendiente por liquidar'
+                )}
+              </div>
+              {excelDetailRes.credit > 0 && (
+                <div className="sm:col-span-3 border-t border-slate-200 pt-2 font-semibold text-emerald-700">
+                  Saldo a favor: {formatMXN(excelDetailRes.credit)}
+                </div>
+              )}
+            </div>
+
+            {excelDetailRes.agency_notes && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-3 text-xs">
+                <p className="font-bold text-amber-900">Comentario privado de agencia</p>
+                <p className="mt-0.5 text-amber-950">{excelDetailRes.agency_notes}</p>
+              </div>
+            )}
+
+            {excelDetailRes.resPayments.length > 0 && (
+              <div className="space-y-1.5">
+                <p className="text-xs font-bold text-slate-700">
+                  Comprobantes y abonos ({excelDetailRes.resPayments.length})
+                </p>
+                {excelDetailRes.resPayments.map((pay) => (
+                  <div
+                    key={pay.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 px-3 py-2 text-xs"
+                  >
+                    <span>
+                      <strong>
+                        {pay.payment_type === 'anticipo' ? 'Anticipo' : 'Abono'}
+                      </strong>{' '}
+                      · Reportado: {formatMXN(pay.reported_amount || 0)}
+                      {isPaymentConfirmed(pay) && (
+                        <span className="ml-1.5 font-semibold text-emerald-700">
+                          (Confirmado: {formatMXN(pay.confirmed_amount || 0)})
+                        </span>
+                      )}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {pay.receipt_url && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPreviewModal({
+                              url: pay.receipt_url,
+                              title: `Comprobante (${pay.payment_type || 'abono'}) · ${excelDetailRes.folio}`,
+                            });
+                            setPreviewZoom(1);
+                          }}
+                          className="rounded-lg border border-slate-300 px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                        >
+                          Ver comprobante
+                        </button>
+                      )}
+                      <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
+                        {isPaymentConfirmed(pay)
+                          ? 'Confirmado'
+                          : pay.status === 'rejected'
+                          ? 'Rechazado'
+                          : 'Pendiente'}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3">
+              <div className="flex flex-wrap items-center gap-2">
+                {excelDetailRes.signature_url && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPreviewModal({
+                        url: excelDetailRes.signature_url,
+                        title: `Firma · ${excelDetailRes.folio}`,
+                      });
+                      setPreviewZoom(1);
+                    }}
+                    className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    Ver firma
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const targetId = excelDetailRes.id;
+                    setExcelDetailId(null);
+                    setSearchQuery('');
+                    setTourFilter('ALL');
+                    setStatusFilter('ALL');
+                    setSelectedReservationId(targetId);
+                    setActiveTab('all');
+                    if (isMobile) {
+                      setMobileDetailOpen(true);
+                    }
+                  }}
+                  className="rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-700"
+                >
+                  Gestionar en Reservaciones
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => setExcelDetailId(null)}
+                className="rounded-lg border border-slate-300 px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Cerrar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Visor de comprobante (imagen o PDF) y firma */}
+      {previewModal.url && (
+        <div
+          onClick={() => setPreviewModal({ url: '', title: '' })}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 60,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            backgroundColor: 'rgba(15, 23, 42, 0.75)',
+            padding: '16px',
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-3xl space-y-3 rounded-2xl bg-white p-5"
+            style={{ maxHeight: '90vh', overflowY: 'auto' }}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-sm font-bold text-slate-900">{previewModal.title}</span>
+              <div className="flex items-center gap-2">
+                {!isPdfUrl(previewModal.url) && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewZoom((z) => Math.max(0.5, z - 0.25))}
+                      className="rounded-lg border px-2.5 py-1 text-xs font-semibold"
+                    >
+                      -
+                    </button>
+                    <span className="text-xs font-semibold">
+                      {Math.round(previewZoom * 100)}%
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewZoom((z) => Math.min(3, z + 0.25))}
+                      className="rounded-lg border px-2.5 py-1 text-xs font-semibold"
+                    >
+                      +
+                    </button>
+                  </>
+                )}
+                <a
+                  href={previewModal.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="rounded-lg border border-slate-300 px-3 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Abrir aparte
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setPreviewModal({ url: '', title: '' })}
+                  className="rounded-lg bg-slate-900 px-3 py-1 text-xs font-semibold text-white"
+                >
+                  Cerrar
+                </button>
+              </div>
+            </div>
+            <div className="overflow-auto rounded-xl border border-slate-200 bg-slate-50 p-3">
+              {isPdfUrl(previewModal.url) ? (
+                <iframe
+                  src={previewModal.url}
+                  title={previewModal.title}
+                  className="h-[70vh] w-full rounded-lg bg-white"
+                />
+              ) : (
+                <img
+                  src={previewModal.url}
+                  alt={previewModal.title}
+                  style={{ transform: `scale(${previewZoom})`, transformOrigin: 'top left' }}
+                  className="max-w-full"
+                />
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
