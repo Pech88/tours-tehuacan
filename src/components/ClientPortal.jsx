@@ -7,8 +7,12 @@ import {
   getTourDisplayPrices,
   tourHasLodging,
   getDateCapacityInfo,
+  isTourAvailableForCatalog,
   getSingleAdultLodgingPolicy,
   buildDefaultRoomArrangement,
+  rebalanceRoomsForCount,
+  canAdjustRoomOccupancy,
+  adjustRoomOccupancyAuto,
   validateRoomArrangement,
   getRoomTypeLabel,
   formatRoomArrangementSummary,
@@ -17,23 +21,78 @@ import {
   formatPromoBenefitLabel,
 } from '../lib/pricing';
 import {
+  generateSecureFolio,
   generateBoardingPassDataUrl,
-  buildWhatsAppConfirmationUrl,
-  buildEmailConfirmationUrl,
+  generateStoryShareDataUrl,
+  copyTextReliable,
 } from '../lib/ticketGenerator';
+import {
+  buildContractData,
+  downloadContractPdf,
+  formatDateES,
+  formatHotelStars,
+} from '../lib/contractGenerator';
 
-function normalizeCurp(value) {
-  return String(value || '')
-    .toUpperCase()
-    .replace(/[^A-Z0-9]/g, '')
-    .slice(0, 18);
+const STEP_LABELS = [
+  { id: 1, short: 'Viaje', title: 'Elige tu viaje' },
+  { id: 2, short: 'Fecha', title: 'Fecha de salida' },
+  { id: 3, short: 'Lugares', title: 'Lugares y hospedaje' },
+  { id: 4, short: 'Viajeros', title: 'Datos de los viajeros' },
+  { id: 5, short: 'Contrato', title: 'Contrato y firma' },
+  { id: 6, short: 'Pago', title: 'Pago y comprobante' },
+];
+
+function formatShortTourDate(isoStr) {
+  if (!isoStr) return 'Próximamente';
+  const match = String(isoStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!match) return String(isoStr);
+  const months = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
+  const mIdx = Math.max(0, Math.min(11, Number(match[2]) - 1));
+  return `${Number(match[3])} ${months[mIdx]} ${match[1]}`;
 }
 
-function generateFolio() {
-  const now = new Date();
-  const y = now.getFullYear();
-  const rnd = Math.floor(100000 + Math.random() * 900000);
-  return `TT-${y}-${rnd}`;
+const BOOKING_DRAFT_KEY = 'tt_booking_draft_v1';
+const BOOKING_DRAFT_TTL_MS = 24 * 60 * 60 * 1000; // 24 horas
+
+function readBookingDraft() {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(BOOKING_DRAFT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (parsed.savedAt && Date.now() - Number(parsed.savedAt) > BOOKING_DRAFT_TTL_MS) {
+      localStorage.removeItem(BOOKING_DRAFT_KEY);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeBookingDraft(payload) {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(BOOKING_DRAFT_KEY, JSON.stringify(payload));
+  } catch {
+    // Si el almacenamiento estuviera casi lleno por la imagen de firma, guardar al menos todo el formulario sin la firma
+    try {
+      const lite = { ...payload, signatureDataUrl: '', hasSignature: false };
+      localStorage.setItem(BOOKING_DRAFT_KEY, JSON.stringify(lite));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+}
+
+function clearBookingDraftStorage() {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.removeItem(BOOKING_DRAFT_KEY);
+  } catch {
+    // ignore
+  }
 }
 
 export default function ClientPortal({
@@ -46,19 +105,12 @@ export default function ClientPortal({
   activeTicketTemplateId = '',
   mediaFocalPoints = {},
   onReservationCreated,
+  onBackHome,
+  navHistory,
   onOpenCheckPortal,
 }) {
-  const topConfirmationRef = useRef(null);
   const signatureCanvasRef = useRef(null);
-  const bookingFormRef = useRef(null);
-  const magicLinkHandledRef = useRef(false);
-
-  const [selectedTourId, setSelectedTourId] = useState('');
-  const [selectedDateId, setSelectedDateId] = useState('');
-  const [promoInput, setPromoInput] = useState('');
-  const [appliedPromoCode, setAppliedPromoCode] = useState('');
-  const [appliedPromoObj, setAppliedPromoObj] = useState(null);
-  const [promoFeedback, setPromoFeedback] = useState(null);
+  const [initialDraft] = useState(() => readBookingDraft());
 
   // Detectar enlace mágico (?codigo=... y opcional ?tour=...)
   const [urlPromoInfo] = useState(() => {
@@ -75,55 +127,143 @@ export default function ClientPortal({
     }
   });
 
+  // Si ya hay un borrador válido para el mismo tour (o sin tour forzado en URL), no reiniciar al Paso 2
+  const hasUsableDraft = Boolean(
+    initialDraft &&
+      initialDraft.selectedTourId &&
+      Number(initialDraft.step) >= 2 &&
+      (!urlPromoInfo.tourId ||
+        String(urlPromoInfo.tourId) === String(initialDraft.selectedTourId))
+  );
+
+  const magicLinkHandledRef = useRef(hasUsableDraft);
+  const restoredDepositRef = useRef(
+    Boolean(hasUsableDraft && String(initialDraft?.reportedDeposit || '').trim())
+  );
+  const prevPricingSyncRef = useRef({ min: null, total: null, tourId: '' });
+
+  const [restoredNotice, setRestoredNotice] = useState(hasUsableDraft);
+  const [step, setStep] = useState(() =>
+    hasUsableDraft ? Math.min(6, Math.max(1, Number(initialDraft.step) || 1)) : 1
+  );
+  const [selectedTourId, setSelectedTourId] = useState(() =>
+    hasUsableDraft ? initialDraft.selectedTourId || '' : ''
+  );
+  const [selectedDateId, setSelectedDateId] = useState(() =>
+    hasUsableDraft ? initialDraft.selectedDateId || '' : ''
+  );
+  const [promoInput, setPromoInput] = useState(() =>
+    hasUsableDraft ? initialDraft.promoInput || '' : ''
+  );
+  const [appliedPromoCode, setAppliedPromoCode] = useState(() =>
+    hasUsableDraft ? initialDraft.appliedPromoCode || '' : ''
+  );
+  const [appliedPromoObj, setAppliedPromoObj] = useState(null);
+  const [promoFeedback, setPromoFeedback] = useState(null);
+
   // Conteo de lugares por paquete: { [pkgId]: { adults, children } }
-  const [packageCounts, setPackageCounts] = useState({});
-  const [hasChildSeats, setHasChildSeats] = useState('no');
-  const [hasLapInfants, setHasLapInfants] = useState('no');
-  const [lapInfants, setLapInfants] = useState(0);
+  const [packageCounts, setPackageCounts] = useState(() =>
+    hasUsableDraft && initialDraft.packageCounts && typeof initialDraft.packageCounts === 'object'
+      ? initialDraft.packageCounts
+      : {}
+  );
+  const [hasChildSeats, setHasChildSeats] = useState(() =>
+    hasUsableDraft && initialDraft.hasChildSeats === 'yes' ? 'yes' : 'no'
+  );
+  const [hasLapInfants, setHasLapInfants] = useState(() =>
+    hasUsableDraft && initialDraft.hasLapInfants === 'yes' ? 'yes' : 'no'
+  );
+  const [lapInfants, setLapInfants] = useState(() =>
+    hasUsableDraft ? Math.max(0, Number(initialDraft.lapInfants) || 0) : 0
+  );
 
-  // Acomodo de habitaciones (cuando el tour incluye hospedaje)
-  const [roomArrangement, setRoomArrangement] = useState([]);
-  const [singleAdultRoomMode, setSingleAdultRoomMode] = useState('shared'); // 'shared' | 'private'
+  // Acomodo de habitaciones
+  const [roomArrangement, setRoomArrangement] = useState(() =>
+    hasUsableDraft && Array.isArray(initialDraft.roomArrangement)
+      ? initialDraft.roomArrangement
+      : []
+  );
+  const [singleAdultRoomMode, setSingleAdultRoomMode] = useState(() =>
+    hasUsableDraft && initialDraft.singleAdultRoomMode === 'private' ? 'private' : 'shared'
+  );
 
-  const [holderName, setHolderName] = useState('');
-  const [phone, setPhone] = useState('');
-  const [email, setEmail] = useState('');
-  const [emergencyContact, setEmergencyContact] = useState('');
-  const [curp, setCurp] = useState('');
-  const [attendeeNames, setAttendeeNames] = useState(['']);
+  // Datos del titular y asistentes (SIN CURP)
+  const [holderName, setHolderName] = useState(() =>
+    hasUsableDraft ? initialDraft.holderName || '' : ''
+  );
+  const [phone, setPhone] = useState(() => (hasUsableDraft ? initialDraft.phone || '' : ''));
+  const [email, setEmail] = useState(() => (hasUsableDraft ? initialDraft.email || '' : ''));
+  const [emergencyContact, setEmergencyContact] = useState(() =>
+    hasUsableDraft ? initialDraft.emergencyContact || '' : ''
+  );
+  const [emailConsent, setEmailConsent] = useState(() =>
+    hasUsableDraft && initialDraft.emailConsent !== undefined
+      ? Boolean(initialDraft.emailConsent)
+      : true
+  );
+  const [attendeeNames, setAttendeeNames] = useState(() =>
+    hasUsableDraft && Array.isArray(initialDraft.attendeeNames) && initialDraft.attendeeNames.length > 0
+      ? initialDraft.attendeeNames
+      : ['']
+  );
+  const [attendeeAges, setAttendeeAges] = useState(() =>
+    hasUsableDraft && Array.isArray(initialDraft.attendeeAges)
+      ? initialDraft.attendeeAges
+      : ['']
+  );
+  const [lapInfantNames, setLapInfantNames] = useState(() =>
+    hasUsableDraft && Array.isArray(initialDraft.lapInfantNames)
+      ? initialDraft.lapInfantNames
+      : []
+  );
+  const [promoAppliedAtPaymentStep, setPromoAppliedAtPaymentStep] = useState(false);
 
-  const [receiptFile, setReceiptFile] = useState(null);
-  const [reportedDeposit, setReportedDeposit] = useState('');
+  // Contrato, firma y pago
+  const [contractAccepted, setContractAccepted] = useState(() =>
+    Boolean(hasUsableDraft && initialDraft.contractAccepted)
+  );
   const [isDrawing, setIsDrawing] = useState(false);
-  const [hasSignature, setHasSignature] = useState(false);
-  const [signatureDataUrl, setSignatureDataUrl] = useState('');
+  const [hasSignature, setHasSignature] = useState(() =>
+    Boolean(hasUsableDraft && initialDraft.hasSignature && initialDraft.signatureDataUrl)
+  );
+  const [signatureDataUrl, setSignatureDataUrl] = useState(() =>
+    hasUsableDraft ? initialDraft.signatureDataUrl || '' : ''
+  );
+  const [receiptFile, setReceiptFile] = useState(null);
+  const [reportedDeposit, setReportedDeposit] = useState(() =>
+    hasUsableDraft ? String(initialDraft.reportedDeposit || '') : ''
+  );
 
+  // Estados de envío y pantalla de confirmación
   const [submitting, setSubmitting] = useState(false);
-  const [formError, setFormError] = useState('');
+  const [stepError, setStepError] = useState('');
   const [confirmedBooking, setConfirmedBooking] = useState(null);
+  const confirmedBookingRef = useRef(null);
+  confirmedBookingRef.current = confirmedBooking;
   const [boardingPassUrl, setBoardingPassUrl] = useState('');
-  const [copiedBankField, setCopiedBankField] = useState('');
+  const [storyShareUrl, setStoryShareUrl] = useState('');
+  const [generatingStory, setGeneratingStory] = useState(false);
+  const [downloadingContract, setDownloadingContract] = useState(false);
+  const [copiedField, setCopiedField] = useState('');
 
   const activeBankAccount = useMemo(
     () => getBankAccountById(activeBankAccountId),
     [activeBankAccountId]
   );
 
-  const handleCopyBankField = async (value, fieldKey) => {
-    try {
-      await navigator.clipboard.writeText(String(value || ''));
-      setCopiedBankField(fieldKey);
+  const handleCopyValue = async (value, fieldKey) => {
+    const ok = await copyTextReliable(String(value || ''));
+    if (ok) {
+      setCopiedField(fieldKey);
       window.setTimeout(() => {
-        setCopiedBankField((prev) => (prev === fieldKey ? '' : prev));
+        setCopiedField((prev) => (prev === fieldKey ? '' : prev));
       }, 1800);
-    } catch {
-      // ignore clipboard errors
     }
   };
 
   const activeTours = useMemo(
-    () => tours.filter((t) => t.is_active !== false),
-    [tours]
+    () => tours.filter((t) => isTourAvailableForCatalog(t, tourDates, reservations)),
+    [tours, tourDates, reservations]
   );
 
   const selectedTour = useMemo(
@@ -154,7 +294,8 @@ export default function ClientPortal({
       .map((d) => ({
         ...d,
         capacity: getDateCapacityInfo(d, reservations),
-      }));
+      }))
+      .filter((d) => !d.capacity.isSoldOut);
   }, [tourDates, selectedTour, reservations]);
 
   const activeDateObj = useMemo(() => {
@@ -213,7 +354,6 @@ export default function ClientPortal({
     return '50% 50%';
   };
 
-  // Cálculo unificado de precios (1 o varios paquetes + descuento de hospedaje para niños)
   const effectivePackageCounts = useMemo(() => {
     if (!selectedTourPackages.length) return {};
     const out = {};
@@ -230,7 +370,6 @@ export default function ClientPortal({
     return out;
   }, [selectedTourPackages, packageCounts, selectedTourHasMultiplePackages, hasChildSeats]);
 
-  // Total de personas globales y solo las que eligieron paquetes con hospedaje
   const peopleTotals = useMemo(() => {
     let adultsCount = 0;
     let childrenCount = 0;
@@ -273,7 +412,8 @@ export default function ClientPortal({
 
   const totalPaidSeats = peopleTotals.paidSeats;
   const hasActiveLodging = peopleTotals.hasActiveLodging;
-  const totalPeopleForRooms = peopleTotals.lodgingTotalPeople; // solo viajeros en paquetes con hospedaje (+ niños en piernas)
+  const totalPeopleForRooms = peopleTotals.lodgingTotalPeople;
+
   const singleAdultPolicy = useMemo(
     () =>
       getSingleAdultLodgingPolicy({
@@ -284,7 +424,21 @@ export default function ClientPortal({
     [hasActiveLodging, peopleTotals.lodgingAdults, totalPeopleForRooms]
   );
 
+  // Si el tour guardado en el borrador ya no existe o fue archivado después de cargar tours, volver limpio al Paso 1
   useEffect(() => {
+    if (!selectedTourId || tours.length === 0) return;
+    const stillActive = activeTours.some((t) => String(t.id) === String(selectedTourId));
+    if (!stillActive) {
+      clearBookingDraftStorage();
+      setSelectedTourId('');
+      setSelectedDateId('');
+      setStep(1);
+      setRestoredNotice(false);
+    }
+  }, [tours.length, activeTours, selectedTourId]);
+
+  useEffect(() => {
+    if (!selectedTour) return;
     setAttendeeNames((prev) => {
       const next = [...prev];
       if (next.length < totalPaidSeats) {
@@ -294,10 +448,33 @@ export default function ClientPortal({
       }
       return next;
     });
-  }, [totalPaidSeats]);
+    setAttendeeAges((prev) => {
+      const next = [...prev];
+      if (next.length < totalPaidSeats) {
+        while (next.length < totalPaidSeats) next.push('');
+      } else if (next.length > totalPaidSeats) {
+        next.length = totalPaidSeats;
+      }
+      return next;
+    });
+  }, [selectedTour, totalPaidSeats]);
 
-  // Recalcular acomodo sugerido de habitaciones cuando cambia el total de viajeros con hospedaje
   useEffect(() => {
+    if (!selectedTour) return;
+    const targetInfants = peopleTotals.infantsCount;
+    setLapInfantNames((prev) => {
+      const next = [...prev];
+      if (next.length < targetInfants) {
+        while (next.length < targetInfants) next.push('');
+      } else if (next.length > targetInfants) {
+        next.length = targetInfants;
+      }
+      return next;
+    });
+  }, [selectedTour, peopleTotals.infantsCount]);
+
+  useEffect(() => {
+    if (!selectedTour) return;
     if (!hasActiveLodging) {
       setSingleAdultRoomMode('shared');
       setRoomArrangement([]);
@@ -316,14 +493,14 @@ export default function ClientPortal({
       if (currentCheck.valid) return prev;
       return buildDefaultRoomArrangement(totalPeopleForRooms);
     });
-  }, [hasActiveLodging, singleAdultPolicy, totalPeopleForRooms, peopleTotals.lodgingAdults]);
+  }, [selectedTour, hasActiveLodging, singleAdultPolicy, totalPeopleForRooms, peopleTotals.lodgingAdults]);
 
-  // Al salir del modo 1 adulto + 1 menor, reiniciar preferencia a compartida
   useEffect(() => {
+    if (!selectedTour) return;
     if (singleAdultPolicy !== 'shared_or_private') {
       setSingleAdultRoomMode('shared');
     }
-  }, [singleAdultPolicy]);
+  }, [selectedTour, singleAdultPolicy]);
 
   const roomValidation = useMemo(() => {
     if (!hasActiveLodging) {
@@ -335,12 +512,11 @@ export default function ClientPortal({
   const effectiveRoomsCount = useMemo(() => {
     if (!hasActiveLodging) return 0;
     if (singleAdultPolicy) return 1;
-    if (totalPeopleForRooms < 2) return 0;
+    if (totalPeopleForRooms < 1) return 0;
     if (roomArrangement.length > 0) return roomArrangement.length;
     return Math.ceil(totalPeopleForRooms / 4);
   }, [hasActiveLodging, singleAdultPolicy, totalPeopleForRooms, roomArrangement.length]);
 
-  // Validar estado del código detectado por enlace mágico para mostrar banner de bienvenida
   const magicLinkValidation = useMemo(() => {
     if (!urlPromoInfo.code) return null;
     return validatePromoCode({
@@ -376,31 +552,57 @@ export default function ClientPortal({
     ]
   );
 
-  // Etiquetas de cada asistente para que el cliente escriba el nombre exacto por paquete
   const attendeeSlots = useMemo(() => {
     const slots = [];
+    const mixedPackages = pricing.activeLines.length > 1;
+    let adultCounter = 0;
+    let childCounter = 0;
     pricing.activeLines.forEach((line) => {
       for (let i = 0; i < line.adults; i += 1) {
+        adultCounter += 1;
         slots.push({
-          label: selectedTourHasMultiplePackages
-            ? `${line.package_name} · Adulto ${i + 1}`
-            : `Adulto ${i + 1}`,
+          label: mixedPackages
+            ? `Adulto ${adultCounter} · ${line.package_name}`
+            : `Adulto ${adultCounter}`,
           packageName: line.package_name,
+          isChild: false,
         });
       }
       for (let i = 0; i < line.children; i += 1) {
+        childCounter += 1;
         slots.push({
-          label: selectedTourHasMultiplePackages
-            ? `${line.package_name} · Niño ${i + 1}`
-            : `Niño con asiento ${i + 1}`,
+          label: mixedPackages
+            ? `Niño ${childCounter} · ${line.package_name}`
+            : `Niño ${childCounter}`,
           packageName: line.package_name,
+          isChild: true,
         });
       }
     });
     return slots;
-  }, [pricing.activeLines, selectedTourHasMultiplePackages]);
+  }, [pricing.activeLines]);
 
   useEffect(() => {
+    if (!selectedTour) return;
+    const prev = prevPricingSyncRef.current;
+    const changed =
+      prev.min !== pricing.minDepositTotal ||
+      prev.total !== pricing.totalAmount ||
+      String(prev.tourId) !== String(selectedTourId);
+
+    prevPricingSyncRef.current = {
+      min: pricing.minDepositTotal,
+      total: pricing.totalAmount,
+      tourId: selectedTourId,
+    };
+
+    // Preservar el monto restaurado del borrador al regresar de la app bancaria
+    if (restoredDepositRef.current) {
+      restoredDepositRef.current = false;
+      return;
+    }
+    if (!changed) return;
+
     if (pricing.minDepositTotal > 0) {
       setReportedDeposit(String(pricing.minDepositTotal));
     } else if (pricing.totalAmount > 0) {
@@ -408,13 +610,82 @@ export default function ClientPortal({
     } else {
       setReportedDeposit('');
     }
-  }, [pricing.minDepositTotal, pricing.totalAmount, selectedTourId]);
+  }, [selectedTour, pricing.minDepositTotal, pricing.totalAmount, selectedTourId]);
 
+  // Guardado automático continuo en localStorage para sobrevivir cambios de app y recargas en celular
   useEffect(() => {
-    if (confirmedBooking && topConfirmationRef.current) {
-      topConfirmationRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (confirmedBooking) {
+      clearBookingDraftStorage();
+      return;
     }
-  }, [confirmedBooking]);
+    if (!selectedTourId && step <= 1) {
+      return;
+    }
+    writeBookingDraft({
+      step,
+      selectedTourId,
+      selectedDateId,
+      promoInput,
+      appliedPromoCode,
+      packageCounts,
+      hasChildSeats,
+      hasLapInfants,
+      lapInfants,
+      roomArrangement,
+      singleAdultRoomMode,
+      holderName,
+      phone,
+      email,
+      emergencyContact,
+      emailConsent,
+      attendeeNames,
+      attendeeAges,
+      lapInfantNames,
+      contractAccepted,
+      hasSignature,
+      signatureDataUrl,
+      reportedDeposit,
+      savedAt: Date.now(),
+    });
+  }, [
+    confirmedBooking,
+    step,
+    selectedTourId,
+    selectedDateId,
+    promoInput,
+    appliedPromoCode,
+    packageCounts,
+    hasChildSeats,
+    hasLapInfants,
+    lapInfants,
+    roomArrangement,
+    singleAdultRoomMode,
+    holderName,
+    phone,
+    email,
+    emergencyContact,
+    emailConsent,
+    attendeeNames,
+    attendeeAges,
+    lapInfantNames,
+    contractAccepted,
+    hasSignature,
+    signatureDataUrl,
+    reportedDeposit,
+  ]);
+
+  // Restaurar dibujo de firma en el canvas si el cliente vuelve al Paso 5
+  useEffect(() => {
+    if (step !== 5 || !signatureDataUrl || !signatureCanvasRef.current) return;
+    const canvas = signatureCanvasRef.current;
+    const ctx = canvas.getContext('2d');
+    const img = new Image();
+    img.onload = () => {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    };
+    img.src = signatureDataUrl;
+  }, [step, signatureDataUrl]);
 
   const applyPromoCodeValue = (rawCode, targetTour, seatsToCheck) => {
     const cleaned = String(rawCode || '').trim().toUpperCase();
@@ -458,7 +729,7 @@ export default function ClientPortal({
     return false;
   };
 
-  const handleSelectTour = (tour, autoCodeOverride = null) => {
+  const handleSelectTour = (tour, autoCodeOverride = null, pushHistory = true) => {
     const pkgs = normalizeTourPackages(tour);
     const firstPkgHasLodging = tourHasLodging(tour) && pkgs[0]?.includes_lodging !== false;
     const initialAdults = firstPkgHasLodging ? 2 : 1;
@@ -467,11 +738,19 @@ export default function ClientPortal({
       initialCounts[p.id] = { adults: idx === 0 ? initialAdults : 0, children: 0 };
     });
 
+    // Auto-seleccionar si solo hay una fecha disponible y no agotada
+    const datesForThis = tourDates
+      .filter((d) => String(d.tour_id) === String(tour.id) && d.is_active !== false)
+      .map((d) => ({ ...d, capacity: getDateCapacityInfo(d, reservations) }));
+    const openDates = datesForThis.filter((d) => !d.capacity.isSoldOut);
+    const autoDateId = openDates.length === 1 ? openDates[0].id : '';
+
     setConfirmedBooking(null);
     setBoardingPassUrl('');
-    setFormError('');
+    setStoryShareUrl('');
+    setStepError('');
     setSelectedTourId(tour.id);
-    setSelectedDateId('');
+    setSelectedDateId(autoDateId);
     setPackageCounts(initialCounts);
     setHasChildSeats('no');
     setHasLapInfants('no');
@@ -492,12 +771,22 @@ export default function ClientPortal({
       setPromoFeedback(null);
     }
 
-    window.setTimeout(() => {
-      bookingFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }, 60);
+    if (pushHistory && step !== 2) {
+      navHistory?.push('client:step:2', () => {
+        if (confirmedBookingRef.current) {
+          onBackHome?.();
+          return;
+        }
+        setStepError('');
+        setStep(1);
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      });
+    }
+    setStep(2);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  // Si el enlace mágico incluye un viaje específico (o el código está amarrado a un solo tour), abrirlo automáticamente
+  // Enlace mágico (?codigo=... y opcional ?tour=...)
   useEffect(() => {
     if (magicLinkHandledRef.current) return;
     if (!urlPromoInfo.code && !urlPromoInfo.tourId) return;
@@ -510,7 +799,7 @@ export default function ClientPortal({
       const targetTour = activeTours.find((t) => String(t.id) === String(targetTourId));
       if (targetTour) {
         magicLinkHandledRef.current = true;
-        handleSelectTour(targetTour, urlPromoInfo.code);
+        handleSelectTour(targetTour, urlPromoInfo.code, false);
         return;
       }
     }
@@ -521,7 +810,7 @@ export default function ClientPortal({
     }
   }, [urlPromoInfo, activeTours, magicLinkValidation]);
 
-  // Revalidar automáticamente si el cliente sube la cantidad de asientos por encima del límite del código
+  // Revalidar código si cambia la cantidad de asientos
   useEffect(() => {
     if (!appliedPromoCode || !selectedTour) return;
     const check = validatePromoCode({
@@ -541,8 +830,16 @@ export default function ClientPortal({
       });
     } else if (check.promo) {
       setAppliedPromoObj(check.promo);
+      setPromoFeedback((prev) =>
+        prev
+          ? prev
+          : {
+              type: 'success',
+              text: `Código ${check.promo.code} aplicado: ${formatPromoBenefitLabel(check.promo)}.`,
+            }
+      );
     }
-  }, [totalPaidSeats, selectedTour, promoCodes, reservations]);
+  }, [appliedPromoCode, totalPaidSeats, selectedTour, promoCodes, reservations]);
 
   const updatePackageCount = (pkgId, field, nextVal) => {
     const safeVal = Math.max(0, Math.floor(Number(nextVal) || 0));
@@ -558,13 +855,8 @@ export default function ClientPortal({
     });
   };
 
-  const handleRoomOccupancyChange = (roomIdx, nextOccupancy) => {
-    const clamped = Math.min(4, Math.max(2, Number(nextOccupancy) || 2));
-    setRoomArrangement((prev) =>
-      prev.map((room, idx) =>
-        idx === roomIdx ? { ...room, occupancy: clamped } : room
-      )
-    );
+  const handleAdjustRoomAuto = (roomIdx, delta) => {
+    setRoomArrangement((prev) => adjustRoomOccupancyAuto(prev, roomIdx, delta));
   };
 
   const handleRoomNoteChange = (roomIdx, noteText) => {
@@ -576,39 +868,26 @@ export default function ClientPortal({
   };
 
   const handleAddRoom = () => {
-    if (totalPeopleForRooms < 2) return;
-    const maxRooms = Math.floor(totalPeopleForRooms / 2);
-    setRoomArrangement((prev) => {
-      if (prev.length >= maxRooms) return prev;
-      const nextCount = prev.length + 1;
-      const base = Math.floor(totalPeopleForRooms / nextCount);
-      const rem = totalPeopleForRooms % nextCount;
-      return Array.from({ length: nextCount }, (_, i) => ({
-        room_number: i + 1,
-        occupancy: base + (i < rem ? 1 : 0),
-        notes: prev[i]?.notes || '',
-      }));
-    });
+    if (totalPeopleForRooms < 1) return;
+    setRoomArrangement((prev) =>
+      rebalanceRoomsForCount(prev, prev.length + 1, totalPeopleForRooms)
+    );
   };
 
   const handleRemoveRoom = (roomIdx) => {
     const minRooms = Math.ceil(totalPeopleForRooms / 4);
     setRoomArrangement((prev) => {
       if (prev.length <= minRooms) return prev;
-      const nextCount = prev.length - 1;
-      const base = Math.floor(totalPeopleForRooms / nextCount);
-      const rem = totalPeopleForRooms % nextCount;
-      const filteredNotes = prev.filter((_, idx) => idx !== roomIdx).map((r) => r.notes || '');
-      return Array.from({ length: nextCount }, (_, i) => ({
-        room_number: i + 1,
-        occupancy: base + (i < rem ? 1 : 0),
-        notes: filteredNotes[i] || '',
-      }));
+      const withoutRemoved = prev.filter((_, idx) => idx !== roomIdx);
+      return rebalanceRoomsForCount(withoutRemoved, prev.length - 1, totalPeopleForRooms);
     });
   };
 
-  const handleApplyPromoCode = () => {
-    applyPromoCodeValue(promoInput, selectedTour, totalPaidSeats);
+  const handleApplyPromoCode = (fromPaymentStep = false) => {
+    const ok = applyPromoCodeValue(promoInput, selectedTour, totalPaidSeats);
+    if (ok && fromPaymentStep) {
+      setPromoAppliedAtPaymentStep(true);
+    }
   };
 
   const handleRemovePromoCode = () => {
@@ -616,6 +895,7 @@ export default function ClientPortal({
     setAppliedPromoObj(null);
     setPromoInput('');
     setPromoFeedback(null);
+    setPromoAppliedAtPaymentStep(false);
   };
 
   // Firma en canvas
@@ -635,9 +915,10 @@ export default function ClientPortal({
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     const { x, y } = getCanvasCoords(e);
-    ctx.strokeStyle = BRAND_INFO.colors.black;
-    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 2.8;
     ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
     ctx.beginPath();
     ctx.moveTo(x, y);
     setIsDrawing(true);
@@ -664,9 +945,10 @@ export default function ClientPortal({
 
   const clearSignature = () => {
     const canvas = signatureCanvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (canvas) {
+      const ctx = canvas.getContext('2d');
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+    }
     setHasSignature(false);
     setSignatureDataUrl('');
   };
@@ -679,89 +961,311 @@ export default function ClientPortal({
     });
   };
 
+  const handleAttendeeAgeChange = (index, value) => {
+    setAttendeeAges((prev) => {
+      const copy = [...prev];
+      copy[index] = value;
+      return copy;
+    });
+  };
+
+  const handleLapInfantNameChange = (index, value) => {
+    setLapInfantNames((prev) => {
+      const copy = [...prev];
+      copy[index] = value;
+      return copy;
+    });
+  };
+
+  // Construir payload de habitaciones y paquetes (reutilizado en vista previa del contrato y al guardar)
+  const roomSummaryInfo = useMemo(() => {
+    let roomArrangementPayload = [];
+    let roomSummaryText = '';
+
+    if (hasActiveLodging) {
+      if (singleAdultPolicy === 'shared_or_private') {
+        const minorsDesc = [
+          pricing.lodgingChildren > 0 ? `${pricing.lodgingChildren} niño(s) (10 años o menos)` : '',
+          pricing.lodgingInfants > 0 ? `${pricing.lodgingInfants} niño(s) en piernas` : '',
+        ]
+          .filter(Boolean)
+          .join(' y ');
+        const groupDesc = minorsDesc ? `1 adulto + ${minorsDesc}` : '1 adulto solo';
+
+        if (singleAdultRoomMode === 'private') {
+          roomArrangementPayload = [
+            {
+              room_number: 1,
+              occupancy: totalPeopleForRooms,
+              mode: 'private',
+              notes: `Habitación exclusiva (${groupDesc})`,
+            },
+          ];
+          roomSummaryText = `1 habitación privada exclusiva (${getRoomTypeLabel(totalPeopleForRooms)}) · ${groupDesc} · +${formatMXN(pricing.extraLodgingAmount)}`;
+        } else {
+          roomArrangementPayload = [
+            {
+              room_number: 1,
+              occupancy: totalPeopleForRooms,
+              mode: 'shared',
+              notes: `Habitación compartida (mismo género, camas separadas) · ${groupDesc}`,
+            },
+          ];
+          roomSummaryText = `Habitación compartida (mismo género, camas separadas) · ${groupDesc}`;
+        }
+      } else {
+        roomArrangementPayload = roomArrangement.map((r, idx) => ({
+          room_number: idx + 1,
+          occupancy: Number(r.occupancy) || 1,
+          mode: 'private',
+          notes: String(r.notes || '').trim(),
+        }));
+        roomSummaryText = formatRoomArrangementSummary(
+          roomArrangementPayload,
+          pricing.extraLodgingAmount,
+          pricing.extraLodgingLabel
+        );
+      }
+    }
+
+    return { roomArrangementPayload, roomSummaryText };
+  }, [
+    hasActiveLodging,
+    singleAdultPolicy,
+    singleAdultRoomMode,
+    totalPeopleForRooms,
+    pricing.lodgingChildren,
+    pricing.lodgingInfants,
+    pricing.extraLodgingAmount,
+    pricing.extraLodgingLabel,
+    roomArrangement,
+  ]);
+
+  // Datos auto-llenados del contrato para mostrar al cliente en el Paso 5 antes de firmar
+  const contractPreviewData = useMemo(() => {
+    if (!selectedTour || step < 5) return null;
+    const effectiveDate = activeDateObj?.departure_date || selectedTour.departure_date || '';
+    const formattedPaidNames = attendeeNames.map((n, idx) => {
+      const cleanName = String(n || '').trim();
+      const slot = attendeeSlots[idx];
+      const tags = [];
+      if (slot?.isChild) {
+        const ageNum = Number(attendeeAges[idx]);
+        if (ageNum >= 1 && ageNum <= 10) {
+          tags.push(`Niño · ${ageNum} ${ageNum === 1 ? 'año' : 'años'}`);
+        } else {
+          tags.push('Niño');
+        }
+      }
+      if (selectedTourHasMultiplePackages && slot?.packageName) {
+        tags.push(slot.packageName);
+      }
+      return tags.length > 0 ? `${cleanName} (${tags.join(' · ')})` : cleanName;
+    });
+    const formattedLapNames = lapInfantNames
+      .map((n) => String(n || '').trim())
+      .filter(Boolean)
+      .map((n) => `${n} (En piernas · sin asiento ni entradas)`);
+    const formattedNames = [...formattedPaidNames, ...formattedLapNames];
+
+    return buildContractData({
+      reservation: {
+        folio: 'POR ASIGNAR AL CONFIRMAR',
+        created_at: new Date().toISOString(),
+        tour_title: selectedTour.title,
+        selected_departure_date: effectiveDate,
+        departure_time: activeDateObj?.departure_time || selectedTour.departure_time || 'Por confirmar',
+        departure_place:
+          activeDateObj?.departure_place ||
+          selectedTour.departure_place ||
+          'Parque Juárez (frente a Woolworth)',
+        return_date: activeDateObj?.return_date || '',
+        return_time: activeDateObj?.return_time || '',
+        transport_type: selectedTour.transport_type || 'Autobús',
+        hotel_name: selectedTourHasLodging ? selectedTour.hotel_name || '' : '',
+        hotel_stars: selectedTourHasLodging ? selectedTour.hotel_stars || 0 : 0,
+        hotel_address: selectedTourHasLodging ? selectedTour.hotel_address || '' : '',
+        holder_name: holderName.trim(),
+        phone: phone.trim(),
+        email: email.trim(),
+        emergency_contact: emergencyContact.trim(),
+        seats: totalPaidSeats,
+        adult_seats: pricing.adults,
+        child_seats: pricing.children,
+        lap_infants: pricing.infants,
+        attendee_names: formattedNames,
+        promo_code_used: appliedPromoCode || null,
+        adult_unit_price: pricing.adultUnitPrice,
+        child_unit_price: pricing.childUnitPrice,
+        total_amount: pricing.totalAmount,
+        total_paid: 0,
+        package_selections: pricing.activeLines,
+        room_arrangement: roomSummaryInfo.roomArrangementPayload,
+        room_summary: roomSummaryInfo.roomSummaryText,
+      },
+      tour: selectedTour,
+      tourDate: activeDateObj,
+      brandInfo: BRAND_INFO,
+    });
+  }, [
+    selectedTour,
+    step,
+    activeDateObj,
+    attendeeNames,
+    attendeeAges,
+    lapInfantNames,
+    attendeeSlots,
+    selectedTourHasMultiplePackages,
+    selectedTourHasLodging,
+    holderName,
+    phone,
+    email,
+    emergencyContact,
+    totalPaidSeats,
+    pricing,
+    appliedPromoCode,
+    roomSummaryInfo,
+  ]);
+
+  // Navegación validada paso a paso con History API real (cada paso adelante crea una entrada genuina)
+  const goToStepDirect = (nextStep) => {
+    setStepError('');
+    setStep(nextStep);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const goForwardToStep = (nextStep) => {
+    const prevStep = step;
+    if (nextStep > prevStep) {
+      navHistory?.push(`client:step:${nextStep}`, () => {
+        if (confirmedBookingRef.current) {
+          onBackHome?.();
+          return;
+        }
+        goToStepDirect(prevStep);
+      });
+    }
+    goToStepDirect(nextStep);
+  };
+
+  const handleStepBackClick = () => {
+    if (step <= 1) return;
+    if (navHistory) {
+      navHistory.pop(`client:step:${step}`, () => goToStepDirect(step - 1));
+    } else {
+      goToStepDirect(step - 1);
+    }
+  };
+
+  const handleNextStep = () => {
+    setStepError('');
+
+    if (step === 2) {
+      if (availableDatesForTour.length > 0 && !activeDateObj) {
+        setStepError('Selecciona una fecha disponible para continuar.');
+        return;
+      }
+      if (activeDateObj?.capacity?.isSoldOut) {
+        setStepError('Esta fecha está agotada. Elige otra fecha disponible.');
+        return;
+      }
+      goForwardToStep(3);
+      return;
+    }
+
+    if (step === 3) {
+      if (totalPaidSeats < 1) {
+        setStepError('Agrega al menos 1 asiento (adulto o niño con asiento) para continuar.');
+        return;
+      }
+      if (activeDateObj?.capacity?.hasLimit && totalPaidSeats > activeDateObj.capacity.availableSeats) {
+        setStepError(
+          `Solo quedan ${activeDateObj.capacity.availableSeats} lugar(es) disponible(s) en esta fecha.`
+        );
+        return;
+      }
+      if (hasActiveLodging && !roomValidation.valid) {
+        setStepError(roomValidation.error || 'Ajusta el acomodo de habitaciones antes de continuar.');
+        return;
+      }
+      goForwardToStep(4);
+      return;
+    }
+
+    if (step === 4) {
+      if (!holderName.trim()) {
+        setStepError('Escribe el nombre completo del titular de la reservación.');
+        return;
+      }
+      if (String(phone || '').replace(/\D/g, '').length < 10) {
+        setStepError('Ingresa un número de WhatsApp / teléfono válido de al menos 10 dígitos.');
+        return;
+      }
+      if (!email.trim() || !email.includes('@')) {
+        setStepError('Ingresa un correo electrónico válido.');
+        return;
+      }
+      if (!emergencyContact.trim()) {
+        setStepError('Ingresa un contacto de emergencia (nombre y teléfono).');
+        return;
+      }
+      if (attendeeNames.some((n) => !String(n || '').trim())) {
+        setStepError('Escribe el nombre completo de cada persona que ocupará asiento.');
+        return;
+      }
+      const missingChildAge = attendeeSlots.some((slot, idx) => {
+        if (!slot?.isChild) return false;
+        const ageNum = Number(attendeeAges[idx]);
+        return !ageNum || ageNum < 1 || ageNum > 10;
+      });
+      if (missingChildAge) {
+        setStepError(
+          'Selecciona la edad de cada niño con asiento (1 a 10 años). Si tiene 11 años o más, regístralo como adulto en el paso anterior.'
+        );
+        return;
+      }
+      if (peopleTotals.infantsCount > 0 && lapInfantNames.some((n) => !String(n || '').trim())) {
+        setStepError('Escribe el nombre completo de cada niño que viaja en piernas.');
+        return;
+      }
+      goForwardToStep(5);
+      return;
+    }
+
+    if (step === 5) {
+      if (!contractAccepted) {
+        setStepError('Marca la casilla de aceptación del contrato y carta responsiva.');
+        return;
+      }
+      if (!hasSignature) {
+        setStepError('Realiza tu firma electrónica en el recuadro antes de continuar.');
+        return;
+      }
+      goForwardToStep(6);
+    }
+  };
+
   const handleSubmitReservation = async (e) => {
     e.preventDefault();
-    setFormError('');
+    setStepError('');
 
-    if (!selectedTour) {
-      setFormError('Selecciona un viaje primero.');
-      return;
-    }
-
-    if (availableDatesForTour.length > 0 && !activeDateObj) {
-      setFormError('Debes seleccionar la fecha del viaje que deseas reservar.');
-      return;
-    }
-
+    if (!selectedTour) return;
     const effectiveDepartureDate =
       activeDateObj?.departure_date || selectedTour.departure_date || null;
 
     if (!effectiveDepartureDate) {
-      setFormError('No hay fecha de salida disponible para este viaje.');
+      setStepError('No hay fecha de salida disponible para este viaje.');
       return;
     }
-
-    if (totalPaidSeats < 1) {
-      setFormError('Debes seleccionar al menos 1 asiento (adulto o niño con asiento).');
-      return;
-    }
-
-    // Validar cupo disponible en la fecha seleccionada
-    if (activeDateObj?.capacity?.hasLimit) {
-      if (activeDateObj.capacity.isSoldOut) {
-        setFormError('Esta fecha ya se encuentra agotada. Selecciona otra fecha disponible.');
-        return;
-      }
-      if (totalPaidSeats > activeDateObj.capacity.availableSeats) {
-        setFormError(
-          `Solo quedan ${activeDateObj.capacity.availableSeats} asiento(s) disponible(s) para la fecha ${effectiveDepartureDate}.`
-        );
-        return;
-      }
-    }
-
-    // Validar acomodo de habitaciones si la selección incluye paquetes con hospedaje
-    if (hasActiveLodging && !roomValidation.valid) {
-      setFormError(roomValidation.error || 'Revisa el acomodo de habitaciones antes de continuar.');
-      return;
-    }
-
-    if (!holderName.trim()) {
-      setFormError('Escribe el nombre completo del titular.');
-      return;
-    }
-
-    const cleanCurp = normalizeCurp(curp);
-    if (cleanCurp.length !== 18) {
-      setFormError('La CURP debe tener exactamente 18 dígitos/caracteres.');
-      return;
-    }
-
-    const missingAttendee = attendeeNames.some((n) => !String(n || '').trim());
-    if (missingAttendee) {
-      setFormError('Escribe el nombre completo de cada persona que ocupará asiento.');
-      return;
-    }
-
-    if (!phone.trim() || !email.trim() || !emergencyContact.trim()) {
-      setFormError('Completa teléfono, correo electrónico y contacto de emergencia.');
-      return;
-    }
-
     if (!receiptFile) {
-      setFormError('Adjunta tu comprobante de pago o anticipo.');
-      return;
-    }
-
-    if (!hasSignature) {
-      setFormError('Realiza tu firma electrónica en el recuadro antes de confirmar.');
+      setStepError('Adjunta la foto o PDF de tu comprobante de pago o anticipo.');
       return;
     }
 
     setSubmitting(true);
 
     try {
-      // Verificación en vivo de cupo por si otro cliente reservó hace segundos
+      // 1. Verificación en vivo de cupo
       if (activeDateObj && Number(activeDateObj.total_seats) > 0) {
         const { data: liveRows } = await supabase
           .from('reservations')
@@ -770,15 +1274,15 @@ export default function ClientPortal({
 
         const liveCapacity = getDateCapacityInfo(activeDateObj, liveRows || []);
         if (liveCapacity.hasLimit && totalPaidSeats > liveCapacity.availableSeats) {
-          setFormError(
-            `El cupo se actualizó: solo quedan ${liveCapacity.availableSeats} asiento(s) disponible(s) para esta fecha.`
+          setStepError(
+            `El cupo se actualizó hace unos instantes: solo quedan ${liveCapacity.availableSeats} lugar(es) disponible(s).`
           );
           setSubmitting(false);
           return;
         }
       }
 
-      // Verificación en vivo de límite/vigencia del código de viajero si se aplicó uno
+      // 2. Verificación en vivo del código de viajero
       if (appliedPromoCode) {
         const [{ data: livePromoRows }, { data: liveResForPromo }] = await Promise.all([
           supabase.from('promo_codes').select('*'),
@@ -786,7 +1290,8 @@ export default function ClientPortal({
         ]);
         const livePromoCheck = validatePromoCode({
           codeInput: appliedPromoCode,
-          promoCodes: Array.isArray(livePromoRows) && livePromoRows.length > 0 ? livePromoRows : promoCodes,
+          promoCodes:
+            Array.isArray(livePromoRows) && livePromoRows.length > 0 ? livePromoRows : promoCodes,
           tour: selectedTour,
           tours: activeTours,
           reservations: Array.isArray(liveResForPromo) ? liveResForPromo : reservations,
@@ -796,37 +1301,23 @@ export default function ClientPortal({
           setAppliedPromoCode('');
           setAppliedPromoObj(null);
           setPromoFeedback({ type: 'error', text: livePromoCheck.reason });
-          setFormError(livePromoCheck.reason || 'El código de viajero ya no está disponible.');
+          setStepError(livePromoCheck.reason || 'El código de viajero ya no está disponible.');
           setSubmitting(false);
           return;
         }
       }
 
-      // Verificar CURP duplicada en el mismo tour y fecha
-      const { data: existingCurpRows, error: curpCheckError } = await supabase
-        .from('reservations')
-        .select('id, folio')
-        .eq('tour_id', selectedTour.id)
-        .eq('selected_departure_date', effectiveDepartureDate)
-        .ilike('curp', cleanCurp);
-
-      if (curpCheckError) throw curpCheckError;
-      if (existingCurpRows && existingCurpRows.length > 0) {
-        setFormError(
-          `Esta CURP ya cuenta con una reservación registrada para este viaje y fecha (Folio: ${existingCurpRows[0].folio}).`
-        );
-        setSubmitting(false);
-        return;
-      }
-
-      const folio = generateFolio();
-      const safeFileName = `${folio}_${Date.now()}_${receiptFile.name.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+      // 3. Subir comprobante a Storage
+      const folio = generateSecureFolio('TT');
+      const safeFileName = `${folio}_${Date.now()}_${receiptFile.name.replace(
+        /[^a-zA-Z0-9._-]/g,
+        '_'
+      )}`;
       const storagePath = `reservas/${safeFileName}`;
 
       const { error: uploadError } = await supabase.storage
         .from(BRAND_INFO.bucketName)
         .upload(storagePath, receiptFile, { upsert: false });
-
       if (uploadError) throw uploadError;
 
       const { data: publicUrlData } = supabase.storage
@@ -836,14 +1327,28 @@ export default function ClientPortal({
       const receiptUrl = publicUrlData?.publicUrl || '';
       const reportedAmountNum = Math.max(0, Number(reportedDeposit) || 0);
 
-      // Si hay varios paquetes, anexar la etiqueta del paquete al nombre para claridad en lista
-      const formattedAttendeeNames = attendeeNames.map((n, idx) => {
+      const formattedPaidAttendeeNames = attendeeNames.map((n, idx) => {
         const cleanName = String(n || '').trim();
-        if (selectedTourHasMultiplePackages && attendeeSlots[idx]?.packageName) {
-          return `${cleanName} (${attendeeSlots[idx].packageName})`;
+        const slot = attendeeSlots[idx];
+        const tags = [];
+        if (slot?.isChild) {
+          const ageNum = Number(attendeeAges[idx]);
+          if (ageNum >= 1 && ageNum <= 10) {
+            tags.push(`Niño · ${ageNum} ${ageNum === 1 ? 'año' : 'años'}`);
+          } else {
+            tags.push('Niño');
+          }
         }
-        return cleanName;
+        if (selectedTourHasMultiplePackages && slot?.packageName) {
+          tags.push(slot.packageName);
+        }
+        return tags.length > 0 ? `${cleanName} (${tags.join(' · ')})` : cleanName;
       });
+      const formattedLapAttendeeNames = lapInfantNames
+        .map((n) => String(n || '').trim())
+        .filter(Boolean)
+        .map((n) => `${n} (En piernas · sin asiento ni entradas)`);
+      const formattedAttendeeNames = [...formattedPaidAttendeeNames, ...formattedLapAttendeeNames];
 
       const packageSelectionsPayload = pricing.activeLines.map((line) => ({
         package_id: line.package_id,
@@ -858,64 +1363,14 @@ export default function ClientPortal({
         subtotal: line.subtotal,
       }));
 
-      let roomArrangementPayload = [];
-      let roomSummaryText = '';
-
-      if (hasActiveLodging) {
-        if (singleAdultPolicy === 'solo_shared_only') {
-          roomArrangementPayload = [
-            {
-              room_number: 1,
-              occupancy: 1,
-              mode: 'shared',
-              notes: 'Habitación compartida (mismo género, camas separadas)',
-            },
-          ];
-          roomSummaryText =
-            '1 adulto solo · Habitación compartida (mismo género, camas separadas)';
-        } else if (singleAdultPolicy === 'shared_or_private') {
-          const minorsDesc = [
-            pricing.lodgingChildren > 0 ? `${pricing.lodgingChildren} menor(es) ≤10 años` : '',
-            pricing.lodgingInfants > 0 ? `${pricing.lodgingInfants} niño(s) en piernas` : '',
-          ]
-            .filter(Boolean)
-            .join(' y ');
-
-          if (singleAdultRoomMode === 'private') {
-            roomArrangementPayload = [
-              {
-                room_number: 1,
-                occupancy: totalPeopleForRooms,
-                mode: 'private',
-                notes: `Habitación privada (1 adulto + ${minorsDesc})`,
-              },
-            ];
-            roomSummaryText = `1 habitación privada (${getRoomTypeLabel(totalPeopleForRooms)}) · 1 adulto + ${minorsDesc} · Diferencia de hospedaje: +${formatMXN(pricing.extraLodgingAmount)}`;
-          } else {
-            roomArrangementPayload = [
-              {
-                room_number: 1,
-                occupancy: totalPeopleForRooms,
-                mode: 'shared',
-                notes: `Habitación compartida (mismo género, camas separadas) · 1 adulto + ${minorsDesc}`,
-              },
-            ];
-            roomSummaryText = `Habitación compartida (mismo género, camas separadas) · 1 adulto + ${minorsDesc}`;
-          }
-        } else {
-          roomArrangementPayload = roomArrangement.map((r, idx) => ({
-            room_number: idx + 1,
-            occupancy: Number(r.occupancy) || 2,
-            mode: 'private',
-            notes: String(r.notes || '').trim(),
-          }));
-          roomSummaryText = formatRoomArrangementSummary(
-            roomArrangementPayload,
-            pricing.extraLodgingAmount,
-            pricing.extraLodgingLabel
-          );
-        }
-      }
+      const depTime = activeDateObj?.departure_time || selectedTour.departure_time || 'Por confirmar';
+      const depPlace =
+        activeDateObj?.departure_place ||
+        selectedTour.departure_place ||
+        'Parque Juárez (frente a Woolworth)';
+      const retDate = activeDateObj?.return_date || null;
+      const retTime = activeDateObj?.return_time || '';
+      const acceptedIso = new Date().toISOString();
 
       const insertPayload = {
         folio,
@@ -923,8 +1378,15 @@ export default function ClientPortal({
         tour_title: selectedTour.title,
         tour_date_id: activeDateObj?.id || null,
         selected_departure_date: effectiveDepartureDate,
+        return_date: retDate,
+        return_time: retTime,
+        transport_type: selectedTour.transport_type || 'Autobús',
+        hotel_name: selectedTourHasLodging ? selectedTour.hotel_name || '' : '',
+        hotel_stars: selectedTourHasLodging ? selectedTour.hotel_stars || null : null,
+        hotel_address: selectedTourHasLodging ? selectedTour.hotel_address || '' : '',
+        contract_accepted_at: acceptedIso,
         holder_name: holderName.trim(),
-        curp: cleanCurp,
+        curp: null,
         phone: phone.trim(),
         email: email.trim(),
         emergency_contact: emergencyContact.trim(),
@@ -942,8 +1404,8 @@ export default function ClientPortal({
         signature_url: signatureDataUrl || null,
         status: 'pendiente_confirmacion',
         package_selections: packageSelectionsPayload,
-        room_arrangement: roomArrangementPayload,
-        room_summary: roomSummaryText,
+        room_arrangement: roomSummaryInfo.roomArrangementPayload,
+        room_summary: roomSummaryInfo.roomSummaryText,
       };
 
       const { data: createdRes, error: insertError } = await supabase
@@ -953,15 +1415,16 @@ export default function ClientPortal({
         .single();
 
       if (insertError) {
-        if (String(insertError.code) === '23505') {
-          setFormError('Ya existe una reservación con esta CURP en este viaje y fecha.');
+        if (String(insertError.code) === '23502' && String(insertError.message || '').includes('curp')) {
+          setStepError(
+            'Falta ejecutar el SQL en Supabase para hacer opcional la columna CURP en la tabla reservations.'
+          );
           setSubmitting(false);
           return;
         }
         throw insertError;
       }
 
-      // Registrar comprobante inicial como pendiente de validación en agencia
       await supabase.from('reservation_payments').insert([
         {
           reservation_id: createdRes.id,
@@ -973,44 +1436,147 @@ export default function ClientPortal({
         },
       ]);
 
-      const depTime = activeDateObj?.departure_time || selectedTour.departure_time || 'Por confirmar';
-      const depPlace =
-        activeDateObj?.departure_place || selectedTour.departure_place || 'Tehuacán, Puebla';
-
+      const tourImgUrl = getTourImage(selectedTour);
       const passImgUrl = await generateBoardingPassDataUrl({
         templateUrl: ticketTemplateUrl,
+        tourImageUrl: tourImgUrl,
         folio,
         holderName: holderName.trim(),
         tourTitle: selectedTour.title,
         departureDate: effectiveDepartureDate,
         departureTime: depTime,
         departurePlace: depPlace,
+        returnDate: retDate || '',
+        returnTime: retTime,
+        transportType: selectedTour.transport_type || 'Autobús',
+        hotelName: selectedTourHasLodging ? selectedTour.hotel_name || '' : '',
+        hotelStars: selectedTourHasLodging ? selectedTour.hotel_stars || 0 : 0,
         adultSeats: pricing.adults,
         childSeats: pricing.children,
         lapInfants: pricing.infants,
+        totalAmount: pricing.totalAmount,
+        totalPaid: 0,
+        paymentStatus: 'apartado',
       });
+
+      clearBookingDraftStorage();
+      setRestoredNotice(false);
+      // Guardar ?folio=... en la barra de dirección para que si regresa desde WhatsApp y recarga, no pierda su boleto
+      if (typeof window !== 'undefined' && window.history?.replaceState) {
+        try {
+          window.history.replaceState(
+            window.history.state || null,
+            '',
+            `${window.location.pathname || '/'}?folio=${encodeURIComponent(folio)}`
+          );
+        } catch {
+          // ignore
+        }
+      }
 
       setBoardingPassUrl(passImgUrl);
       setConfirmedBooking({
         ...createdRes,
         departure_time: depTime,
         departure_place: depPlace,
+        reported_deposit: reportedAmountNum,
+        linkedTour: selectedTour,
+        linkedDate: activeDateObj,
+        tourImgUrl,
         pricing,
       });
 
+      window.scrollTo({ top: 0, behavior: 'smooth' });
       if (onReservationCreated) {
         await onReservationCreated();
       }
     } catch (err) {
-      setFormError(err?.message || 'Ocurrió un error al registrar tu reservación.');
+      setStepError(err?.message || 'Ocurrió un error al registrar tu reservación.');
     } finally {
       setSubmitting(false);
     }
   };
 
+  const handleDownloadConfirmedPass = () => {
+    if (!boardingPassUrl || !confirmedBooking) return;
+    const link = document.createElement('a');
+    link.href = boardingPassUrl;
+    link.download = `Pase-Abordar-${confirmedBooking.folio}.png`;
+    link.click();
+  };
+
+  const handleGenerateStoryAfterBooking = async () => {
+    if (!confirmedBooking) return;
+    setGeneratingStory(true);
+    try {
+      const url = await generateStoryShareDataUrl({
+        tourImageUrl: confirmedBooking.tourImgUrl || '',
+        templateUrl: ticketTemplateUrl,
+        tourTitle: confirmedBooking.tour_title,
+        departureDate: confirmedBooking.selected_departure_date,
+        transportType: confirmedBooking.transport_type || 'Autobús',
+      });
+      setStoryShareUrl(url);
+    } finally {
+      setGeneratingStory(false);
+    }
+  };
+
+  const handleShareStoryNative = async () => {
+    if (!storyShareUrl) return;
+    try {
+      if (navigator.share && navigator.canShare) {
+        const res = await fetch(storyShareUrl);
+        const blob = await res.blob();
+        const file = new File([blob], 'Mi-Viaje-Tours-Tehuacan.png', { type: 'image/png' });
+        if (navigator.canShare({ files: [file] })) {
+          await navigator.share({
+            files: [file],
+            title: '¡Nos vamos de viaje con Tours Tehuacán!',
+            text: `¡Nos vamos a ${confirmedBooking?.tour_title || 'un gran destino'} con Tours Tehuacán!`,
+          });
+          return;
+        }
+      }
+    } catch {
+      // Fallback a descarga directa
+    }
+    const link = document.createElement('a');
+    link.href = storyShareUrl;
+    link.download = `Historia-${confirmedBooking?.folio || 'Viaje'}.png`;
+    link.click();
+  };
+
+  const handleDownloadConfirmedContract = async () => {
+    if (!confirmedBooking) return;
+    setDownloadingContract(true);
+    try {
+      await downloadContractPdf({
+        reservation: confirmedBooking,
+        tour: confirmedBooking.linkedTour || null,
+        tourDate: confirmedBooking.linkedDate || null,
+        brandInfo: BRAND_INFO,
+      });
+    } finally {
+      setDownloadingContract(false);
+    }
+  };
+
   const handleResetForNewBooking = () => {
+    clearBookingDraftStorage();
+    setRestoredNotice(false);
+    if (typeof window !== 'undefined' && window.history?.replaceState) {
+      try {
+        if (window.location.search) {
+          window.history.replaceState(window.history.state || null, '', window.location.pathname || '/');
+        }
+      } catch {
+        // ignore
+      }
+    }
     setConfirmedBooking(null);
     setBoardingPassUrl('');
+    setStoryShareUrl('');
     setSelectedTourId('');
     setSelectedDateId('');
     setPromoInput('');
@@ -1024,538 +1590,825 @@ export default function ClientPortal({
     setSingleAdultRoomMode('shared');
     setRoomArrangement([]);
     setHolderName('');
-    setCurp('');
     setPhone('');
     setEmail('');
     setEmergencyContact('');
     setAttendeeNames(['']);
+    setAttendeeAges(['']);
+    setLapInfantNames([]);
+    setEmailConsent(true);
+    setPromoAppliedAtPaymentStep(false);
+    setContractAccepted(false);
     setReceiptFile(null);
     clearSignature();
-    setFormError('');
+    setStepError('');
+    if (navHistory) {
+      navHistory.popTo('client:step:2', () => setStep(1));
+    } else {
+      setStep(1);
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const handlePrintContract = () => {
-    window.print();
-  };
-
-  // Paquete único (para tours sin paquetes múltiples)
   const singlePkg = selectedTourPackages[0] || null;
   const singlePkgCount = singlePkg
     ? packageCounts[singlePkg.id] || { adults: 0, children: 0 }
     : { adults: 0, children: 0 };
 
-  return (
-    <div className="space-y-8">
-      {/* Confirmación superior al reservar */}
-      {confirmedBooking && (
-        <div
-          ref={topConfirmationRef}
-          className="rounded-2xl border-2 bg-white p-6 shadow-lg"
-          style={{ borderColor: BRAND_INFO.colors.limeGreen }}
-        >
-          <div className="flex flex-wrap items-center justify-between gap-4 border-b pb-4">
-            <div>
-              <span
-                className="inline-block rounded-full px-3 py-1 text-xs font-bold text-white"
-                style={{ backgroundColor: BRAND_INFO.colors.royalBlue }}
-              >
-                RESERVACIÓN REGISTRADA · FOLIO {confirmedBooking.folio}
-              </span>
-              <h2 className="mt-2 text-2xl font-extrabold text-slate-900">
-                ¡Listo, {confirmedBooking.holder_name}! Tu solicitud ya quedó registrada
-              </h2>
-              <p className="text-sm text-slate-600">
-                Tu comprobante quedó en revisión por el equipo de {BRAND_INFO.agencyName}. Descarga tu pase de abordar y tu contrato.
-              </p>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={handleResetForNewBooking}
-                className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-800 hover:bg-slate-50"
-              >
-                Hacer otra reservación
-              </button>
-              {onOpenCheckPortal && (
+  // ============================================================================
+  // PANTALLA FINAL DE CONFIRMACIÓN (PASE QR CLICKEABLE + CONTRATO ARRIBA + HISTORIA)
+  // ============================================================================
+  if (confirmedBooking) {
+    return (
+      <div className="tt-step-enter mx-auto max-w-5xl space-y-6">
+        <div className="overflow-hidden rounded-3xl border-2 border-emerald-300 bg-white shadow-lg">
+          <div
+            className="h-2 w-full"
+            style={{ background: 'linear-gradient(90deg, #ff1616 0%, #5271ff 50%, #bcc41c 100%)' }}
+          />
+          <div className="space-y-6 p-6 sm:p-8">
+            <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-5">
+              <div>
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-100 px-3 py-1 text-xs font-extrabold text-emerald-800">
+                  ✓ ¡Reservación registrada con éxito!
+                </span>
+                <h2 className="mt-2 text-2xl font-black tracking-tight text-slate-900 sm:text-3xl">
+                  ¡Listo, {confirmedBooking.holder_name}! Nos vamos de viaje
+                </h2>
+                <p className="mt-1.5 text-sm text-slate-600">
+                  Tu comprobante quedó en revisión con nuestro equipo. Recibirás una notificación por{' '}
+                  <strong>WhatsApp y/o correo electrónico</strong> en cuanto confirmemos tu pago.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {onOpenCheckPortal && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenCheckPortal(confirmedBooking.folio, 'consult')}
+                    className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-extrabold text-slate-800 hover:bg-slate-50"
+                    style={{ cursor: 'pointer' }}
+                  >
+                    Ver mi reservación
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => onOpenCheckPortal(confirmedBooking.folio)}
-                  className="rounded-xl px-4 py-2 text-sm font-semibold text-white"
-                  style={{ backgroundColor: BRAND_INFO.colors.orange }}
+                  onClick={handleResetForNewBooking}
+                  className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                  style={{ cursor: 'pointer' }}
                 >
-                  Consultar reservación y abonos
+                  Reservar otro viaje
                 </button>
-              )}
+              </div>
             </div>
-          </div>
 
-          <div className="mt-5 grid gap-6 lg:grid-cols-2">
-            <div>
-              <p className="mb-2 text-sm font-bold text-slate-800">
-                Pase de abordar para mostrar al abordar
-              </p>
-              {boardingPassUrl && (
-                <img
-                  src={boardingPassUrl}
-                  alt={`Pase de abordar ${confirmedBooking.folio}`}
-                  className="w-full rounded-xl border border-slate-200 shadow-sm"
-                />
-              )}
-              <div className="mt-3 flex flex-wrap gap-2">
+            {/* Tarjeta principal de Folio + Botón Descargar Contrato PDF en primer plano */}
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-slate-50 p-4">
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  Tu folio privado de reservación
+                </p>
+                <p className="font-mono text-2xl font-black tracking-wider text-slate-900">
+                  {confirmedBooking.folio}
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={downloadingContract}
+                  onClick={handleDownloadConfirmedContract}
+                  className="rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-extrabold text-white shadow-sm transition hover:bg-slate-800 disabled:opacity-50"
+                  style={{ cursor: 'pointer' }}
+                >
+                  {downloadingContract ? 'Generando PDF...' : '📄 Descargar Contrato (PDF)'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleCopyValue(confirmedBooking.folio, 'confFolio')}
+                  className="rounded-xl border px-3.5 py-2.5 text-xs font-bold transition"
+                  style={{
+                    cursor: 'pointer',
+                    backgroundColor: copiedField === 'confFolio' ? '#059669' : '#ffffff',
+                    borderColor: copiedField === 'confFolio' ? '#059669' : '#cbd5e1',
+                    color: copiedField === 'confFolio' ? '#ffffff' : '#334155',
+                  }}
+                >
+                  {copiedField === 'confFolio' ? '✓ Folio copiado' : 'Copiar folio'}
+                </button>
+              </div>
+            </div>
+
+            <div className="grid gap-6 lg:grid-cols-12">
+              {/* Pase de Abordar Oficial: click directo sobre la imagen descarga + botón abajo */}
+              <div className="space-y-3 lg:col-span-6">
+                <p className="text-sm font-extrabold text-slate-900">
+                  Tu Pase de Abordar Oficial (con código QR)
+                </p>
+                {boardingPassUrl && (
+                  <div className="flex flex-col items-center rounded-2xl bg-slate-900/5 p-3">
+                    <button
+                      type="button"
+                      onClick={handleDownloadConfirmedPass}
+                      title="Toca la imagen para descargar tu Pase de Abordar"
+                      className="group flex flex-col items-center focus:outline-none"
+                      style={{ cursor: 'pointer' }}
+                    >
+                      <img
+                        src={boardingPassUrl}
+                        alt={`Pase de abordar ${confirmedBooking.folio}`}
+                        className="tt-ticket-reveal max-h-[540px] w-auto max-w-full rounded-2xl shadow-lg transition group-hover:scale-[1.01]"
+                      />
+                      <span className="mt-2.5 text-xs font-bold text-blue-700">
+                        Toca la imagen para descargar tu Pase de Abordar
+                      </span>
+                    </button>
+                  </div>
+                )}
                 {boardingPassUrl && (
                   <a
                     href={boardingPassUrl}
-                    download={`Boleto-${confirmedBooking.folio}.png`}
-                    className="rounded-xl px-4 py-2.5 text-sm font-bold text-white"
-                    style={{ backgroundColor: BRAND_INFO.colors.royalBlue }}
+                    download={`Pase-Abordar-${confirmedBooking.folio}.png`}
+                    className="block w-full rounded-xl bg-blue-600 px-4 py-3 text-center text-xs font-extrabold text-white shadow-sm hover:bg-blue-700"
                   >
-                    Descargar boleto (PNG)
+                    Descargar Pase de Abordar (PNG)
                   </a>
                 )}
-                <button
-                  type="button"
-                  onClick={handlePrintContract}
-                  className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-bold text-slate-800 hover:bg-slate-50"
-                >
-                  Descargar contrato (PDF)
-                </button>
               </div>
-            </div>
 
-            <div className="flex flex-col justify-between rounded-xl bg-slate-50 p-4">
-              <div className="space-y-2 text-sm text-slate-700">
-                <p className="font-bold text-slate-900">Resumen del viaje</p>
-                <p><strong>Folio:</strong> {confirmedBooking.folio}</p>
-                <p><strong>Titular:</strong> {confirmedBooking.holder_name}</p>
-                <p><strong>Tour:</strong> {confirmedBooking.tour_title}</p>
-                <p><strong>Fecha:</strong> {confirmedBooking.selected_departure_date}</p>
-                <p><strong>Hora y lugar de salida:</strong> {confirmedBooking.departure_time} · {confirmedBooking.departure_place}</p>
-                <p>
-                  <strong>Asientos:</strong> {confirmedBooking.seats} ({confirmedBooking.adult_seats} adulto(s), {confirmedBooking.child_seats} niño(s){confirmedBooking.lap_infants > 0 ? `, ${confirmedBooking.lap_infants} en piernas` : ''})
-                </p>
-                {Array.isArray(confirmedBooking.package_selections) &&
-                  confirmedBooking.package_selections.length > 0 && (
-                    <p>
-                      <strong>Paquetes:</strong>{' '}
-                      {formatPackageSelectionsSummary(confirmedBooking.package_selections)}
-                    </p>
-                  )}
-                {confirmedBooking.room_summary && (
-                  <p>
-                    <strong>Habitaciones:</strong> {confirmedBooking.room_summary}
+              {/* Derecha: Historia compartible 9:16 + Resumen del viaje */}
+              <div className="space-y-5 lg:col-span-6">
+                <div className="space-y-3 rounded-3xl border border-indigo-200 bg-gradient-to-br from-indigo-50 via-white to-blue-50 p-5">
+                  <span className="inline-block rounded-full bg-indigo-100 px-2.5 py-0.5 text-[10px] font-extrabold text-indigo-800">
+                    ✨ Plus para tus redes
+                  </span>
+                  <h3 className="text-base font-black text-slate-900">
+                    ¡Presume tu viaje en tus Estados o Instagram!
+                  </h3>
+                  <p className="text-xs text-slate-600">
+                    Generamos una imagen especial estilo pase de abordar <strong>sin mostrar tu folio ni ningún dato privado</strong> para que la compartas con tus amigos.
                   </p>
-                )}
-                <p><strong>Total del viaje:</strong> {formatMXN(confirmedBooking.total_amount)}</p>
-              </div>
 
-              <div className="mt-5 space-y-2 border-t pt-4">
-                <p className="text-xs font-bold uppercase tracking-wide text-slate-500">
-                  Enviar confirmación en un clic
-                </p>
-                <div className="flex flex-wrap gap-2">
-                  <a
-                    href={buildWhatsAppConfirmationUrl({
-                      phone: confirmedBooking.phone,
-                      folio: confirmedBooking.folio,
-                      holderName: confirmedBooking.holder_name,
-                      tourTitle: confirmedBooking.tour_title,
-                      departureDate: confirmedBooking.selected_departure_date,
-                      departureTime: confirmedBooking.departure_time,
-                      departurePlace: confirmedBooking.departure_place,
-                      totalSeats: confirmedBooking.seats,
-                      totalAmount: confirmedBooking.total_amount,
-                      totalPaid: confirmedBooking.total_paid || 0,
-                    })}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-bold text-white hover:bg-emerald-700"
-                  >
-                    Enviar por WhatsApp Web
-                  </a>
-                  <a
-                    href={buildEmailConfirmationUrl({
-                      email: confirmedBooking.email,
-                      folio: confirmedBooking.folio,
-                      holderName: confirmedBooking.holder_name,
-                      tourTitle: confirmedBooking.tour_title,
-                      departureDate: confirmedBooking.selected_departure_date,
-                      departureTime: confirmedBooking.departure_time,
-                      departurePlace: confirmedBooking.departure_place,
-                      totalSeats: confirmedBooking.seats,
-                      totalAmount: confirmedBooking.total_amount,
-                      totalPaid: confirmedBooking.total_paid || 0,
-                    })}
-                    className="rounded-xl bg-slate-800 px-4 py-2.5 text-sm font-bold text-white hover:bg-slate-900"
-                  >
-                    Enviar por Correo
-                  </a>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Aviso de enlace mágico con código de viajero detectado */}
-      {urlPromoInfo.code && !confirmedBooking && (
-        <div
-          className={`flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-5 py-3.5 text-sm shadow-sm ${
-            magicLinkValidation?.valid
-              ? 'border-emerald-300 bg-emerald-50 text-emerald-950'
-              : 'border-amber-300 bg-amber-50 text-amber-950'
-          }`}
-        >
-          <div>
-            {magicLinkValidation?.valid ? (
-              <>
-                <p className="font-extrabold">
-                  Código de viajero <span className="font-mono">{urlPromoInfo.code}</span> listo para aplicarse automáticamente
-                </p>
-                <p className="text-xs text-emerald-800">
-                  Beneficio: <strong>{magicLinkValidation.benefitLabel}</strong>. Solo elige tu viaje abajo y se aplicará en tu cotización sin escribir nada.
-                </p>
-              </>
-            ) : (
-              <>
-                <p className="font-bold">
-                  Enlace con código <span className="font-mono">{urlPromoInfo.code}</span>
-                </p>
-                <p className="text-xs text-amber-900">
-                  {magicLinkValidation?.reason || 'Este código no se encuentra disponible actualmente.'}
-                </p>
-              </>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* Catálogo de viajes */}
-      <section>
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-xl font-extrabold text-slate-900">Próximos viajes disponibles</h2>
-            <p className="text-sm text-slate-600">Elige un tour y selecciona la fecha de salida.</p>
-          </div>
-        </div>
-
-        <div className="grid gap-5 md:grid-cols-2 lg:grid-cols-3">
-          {activeTours.map((tour) => {
-            const isSelected = String(tour.id) === String(selectedTourId);
-            const tourDatesList = tourDates.filter(
-              (d) => String(d.tour_id) === String(tour.id) && d.is_active !== false
-            );
-            const priceInfo = getTourDisplayPrices(tour);
-            const hasLodging = tourHasLodging(tour);
-            const tourIncs = Array.isArray(tour.inclusions) ? tour.inclusions : [];
-
-            return (
-              <div
-                key={tour.id}
-                className={`flex flex-col overflow-hidden rounded-2xl border bg-white shadow-sm transition ${
-                  isSelected ? 'ring-2' : 'border-slate-200 hover:shadow-md'
-                }`}
-                style={{
-                  borderColor: isSelected ? BRAND_INFO.colors.royalBlue : undefined,
-                }}
-              >
-                <img
-                  src={getTourImage(tour)}
-                  alt={tour.title}
-                  className="h-44 w-full object-cover"
-                  style={{ objectPosition: getTourImagePosition(tour) }}
-                />
-                <div className="flex flex-1 flex-col p-4">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {hasLodging && (
-                      <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[10px] font-bold text-indigo-800">
-                        Con hospedaje
-                      </span>
-                    )}
-                    {priceInfo.hasMultiplePackages && (
-                      <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-800">
-                        {priceInfo.packages.length} paquetes
-                      </span>
-                    )}
-                  </div>
-
-                  <h3 className="mt-1.5 text-lg font-bold text-slate-900">{tour.title}</h3>
-                  {tour.description && (
-                    <p className="mt-1 line-clamp-2 text-sm text-slate-600">{tour.description}</p>
-                  )}
-
-                  {tourIncs.length > 0 && (
-                    <p className="mt-2 line-clamp-2 text-[11px] text-slate-500">
-                      <strong>Incluye:</strong> {tourIncs.slice(0, 4).join(' · ')}
-                      {tourIncs.length > 4 ? ` (+${tourIncs.length - 4})` : ''}
-                    </p>
-                  )}
-
-                  <div className="mt-auto pt-3">
-                    <div className="flex items-baseline justify-between gap-2">
-                      <div>
-                        <span className="text-xs text-slate-500">
-                          {priceInfo.hasMultiplePackages &&
-                          priceInfo.minNormalPrice !== priceInfo.maxNormalPrice
-                            ? 'Desde'
-                            : 'Precio normal'}
-                        </span>
-                        <p
-                          className="text-lg font-extrabold"
-                          style={{ color: BRAND_INFO.colors.royalBlue }}
-                        >
-                          {formatMXN(priceInfo.minNormalPrice)}
-                        </p>
-                      </div>
-                      <span className="rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-700">
-                        {tourDatesList.length > 0
-                          ? `${tourDatesList.length} fecha(s) activa(s)`
-                          : tour.departure_date || 'Fecha por definir'}
-                      </span>
-                    </div>
+                  {!storyShareUrl ? (
                     <button
                       type="button"
-                      onClick={() => handleSelectTour(tour)}
-                      className="mt-4 w-full rounded-xl py-2.5 text-sm font-bold text-white transition"
-                      style={{
-                        backgroundColor: isSelected
-                          ? BRAND_INFO.colors.orange
-                          : BRAND_INFO.colors.royalBlue,
-                      }}
+                      disabled={generatingStory}
+                      onClick={handleGenerateStoryAfterBooking}
+                      className="w-full rounded-xl bg-indigo-600 py-3 text-xs font-extrabold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-60"
+                      style={{ cursor: 'pointer' }}
                     >
-                      {isSelected ? 'Viaje seleccionado' : 'Reservar este viaje'}
+                      {generatingStory
+                        ? 'Creando tu Historia...'
+                        : '✨ Generar imagen para Historia / Estado (9:16)'}
                     </button>
-                  </div>
+                  ) : (
+                    <div className="space-y-3">
+                      <div className="flex justify-center">
+                        <img
+                          src={storyShareUrl}
+                          alt="Historia para compartir"
+                          className="tt-ticket-reveal max-h-72 w-auto rounded-2xl border border-slate-200 shadow-md"
+                        />
+                      </div>
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        <button
+                          type="button"
+                          onClick={handleShareStoryNative}
+                          className="rounded-xl bg-indigo-600 py-2.5 text-xs font-extrabold text-white hover:bg-indigo-700"
+                        >
+                          Compartir ahora
+                        </button>
+                        <a
+                          href={storyShareUrl}
+                          download={`Historia-${confirmedBooking.folio}.png`}
+                          className="rounded-xl border border-indigo-200 bg-white py-2.5 text-center text-xs font-bold text-indigo-900 hover:bg-indigo-50"
+                        >
+                          Descargar Historia (PNG)
+                        </a>
+                      </div>
+                    </div>
+                  )}
                 </div>
+
+                {/* Resumen limpio del viaje */}
+                <div className="space-y-2 rounded-3xl border border-slate-200 bg-slate-50 p-5 text-xs text-slate-700">
+                  <p className="text-sm font-black text-slate-900">Resumen de tu viaje</p>
+                  <p>
+                    <strong>Viaje:</strong> {confirmedBooking.tour_title}
+                  </p>
+                  <p>
+                    <strong>Salida:</strong> {formatDateES(confirmedBooking.selected_departure_date)} ·{' '}
+                    {confirmedBooking.departure_time}
+                  </p>
+                  <p>
+                    <strong>Punto de abordaje:</strong> {confirmedBooking.departure_place}
+                  </p>
+                  <p>
+                    <strong>Lugares:</strong> {confirmedBooking.seats} asiento(s)
+                    {Number(confirmedBooking.lap_infants) > 0
+                      ? ` + ${confirmedBooking.lap_infants} niño(s) en piernas`
+                      : ''}
+                  </p>
+                  <p>
+                    <strong>Total del viaje:</strong>{' '}
+                    <span className="font-black text-slate-900">
+                      {formatMXN(confirmedBooking.total_amount)}
+                    </span>
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // ============================================================================
+  // BARRA DE PROGRESO SUPERIOR (PASO 1 AL 6)
+  // ============================================================================
+  const currentStepInfo = STEP_LABELS.find((s) => s.id === step) || STEP_LABELS[0];
+  const progressPercent = Math.round((step / STEP_LABELS.length) * 100);
+
+  return (
+    <div className="mx-auto max-w-4xl space-y-6 pb-28 sm:pb-12">
+      {/* Aviso sutil cuando se recuperó el progreso automáticamente tras cambiar de app */}
+      {restoredNotice && step >= 2 && selectedTour && (
+        <div className="tt-step-enter flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-900">
+          <span className="font-bold">
+            ✓ Recuperamos tu avance automáticamente. Puedes continuar justo donde te quedaste.
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleResetForNewBooking}
+              className="rounded-lg border border-emerald-300 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-50"
+              style={{ cursor: 'pointer' }}
+            >
+              Empezar de cero
+            </button>
+            <button
+              type="button"
+              onClick={() => setRestoredNotice(false)}
+              className="rounded-lg px-2 py-1 text-[11px] font-bold text-emerald-800 hover:bg-emerald-100"
+              style={{ cursor: 'pointer' }}
+            >
+              Ocultar
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Encabezado de progreso minimalista */}
+      <div className="rounded-3xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            {step > 1 ? (
+              <button
+                type="button"
+                onClick={handleStepBackClick}
+                className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                style={{ cursor: 'pointer' }}
+              >
+                ← Atrás
+              </button>
+            ) : (
+              onBackHome && (
+                <button
+                  type="button"
+                  onClick={onBackHome}
+                  className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                  style={{ cursor: 'pointer' }}
+                >
+                  ← Menú principal
+                </button>
+              )
+            )}
+            <div>
+              <p className="text-[11px] font-extrabold uppercase tracking-wider text-blue-600">
+                Paso {step} de {STEP_LABELS.length}
+              </p>
+              <h2 className="text-base font-black text-slate-900 sm:text-lg">
+                {currentStepInfo.title}
+              </h2>
+            </div>
+          </div>
+
+          {selectedTour && step > 1 && (
+            <div className="flex items-center gap-2 rounded-2xl border border-slate-200 bg-slate-50 px-3 py-1.5">
+              <img
+                src={getTourImage(selectedTour)}
+                alt=""
+                className="h-7 w-7 rounded-lg object-cover"
+              />
+              <span className="max-w-[170px] truncate text-xs font-bold text-slate-800 sm:max-w-[240px]">
+                {selectedTour.title}
+              </span>
+            </div>
+          )}
+        </div>
+
+        {/* Barra de progreso suave */}
+        <div className="mt-3.5 h-2 w-full overflow-hidden rounded-full bg-slate-100">
+          <div
+            className="h-full rounded-full transition-all duration-500"
+            style={{
+              width: `${progressPercent}%`,
+              background: 'linear-gradient(90deg, #ff1616 0%, #5271ff 60%, #bcc41c 100%)',
+            }}
+          />
+        </div>
+
+        {/* Indicadores compactos de pasos */}
+        <div className="mt-2.5 hidden grid-cols-6 gap-1 text-center text-[11px] sm:grid">
+          {STEP_LABELS.map((item) => {
+            const done = item.id < step;
+            const current = item.id === step;
+            return (
+              <div
+                key={item.id}
+                className={`font-bold ${
+                  current
+                    ? 'text-blue-700'
+                    : done
+                    ? 'text-emerald-700'
+                    : 'text-slate-400'
+                }`}
+              >
+                {done ? '✓ ' : `${item.id}. `}
+                {item.short}
               </div>
             );
           })}
         </div>
-      </section>
+      </div>
 
-      {/* Formulario de reservación */}
-      {selectedTour && (
-        <form
-          ref={bookingFormRef}
-          onSubmit={handleSubmitReservation}
-          className="space-y-6 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"
-        >
-          <div className="border-b pb-4">
-            <h2 className="text-xl font-extrabold text-slate-900">
-              Reservación: {selectedTour.title}
-            </h2>
-            {selectedTour.description && (
-              <p className="mt-1 text-sm text-slate-600">{selectedTour.description}</p>
-            )}
-            {selectedTourInclusions.length > 0 && (
-              <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
-                <p className="text-xs font-extrabold uppercase tracking-wide text-slate-700">
-                  Qué incluye este viaje
+      {/* ==================================================================== */}
+      {/* PASO 1: CATÁLOGO DE VIAJES                                           */}
+      {/* ==================================================================== */}
+      {step === 1 && (
+        <div key="step-1" className="tt-step-enter space-y-5">
+          {urlPromoInfo.code && (
+            <div
+              className={`rounded-2xl border px-5 py-3.5 text-sm shadow-sm ${
+                magicLinkValidation?.valid
+                  ? 'border-emerald-300 bg-emerald-50 text-emerald-950'
+                  : 'border-amber-300 bg-amber-50 text-amber-950'
+              }`}
+            >
+              {magicLinkValidation?.valid ? (
+                <>
+                  <p className="font-extrabold">
+                    🎉 Código de viajero <span className="font-mono">{urlPromoInfo.code}</span> listo para aplicarse automáticamente
+                  </p>
+                  <p className="text-xs text-emerald-800">
+                    Beneficio: <strong>{magicLinkValidation.benefitLabel}</strong>. Solo elige tu destino abajo.
+                  </p>
+                </>
+              ) : (
+                <p className="text-xs font-bold">
+                  Código {urlPromoInfo.code}: {magicLinkValidation?.reason || 'No disponible.'}
                 </p>
-                <div className="mt-2 flex flex-wrap gap-1.5">
-                  {selectedTourInclusions.map((inc, idx) => (
-                    <span
-                      key={idx}
-                      className="rounded-full border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700"
-                    >
-                      ✓ {inc}
-                    </span>
-                  ))}
-                </div>
+              )}
+            </div>
+          )}
+
+          {activeTours.length === 0 ? (
+            <div className="rounded-3xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-600 shadow-sm">
+              Por el momento no hay viajes activos en el catálogo. ¡Contáctanos por WhatsApp para conocer las próximas salidas!
+            </div>
+          ) : (
+            <div className="grid gap-5 md:grid-cols-2">
+              {activeTours.map((tour, tourIdx) => {
+                const openDatesList = tourDates
+                  .filter((d) => String(d.tour_id) === String(tour.id) && d.is_active !== false)
+                  .map((d) => ({ ...d, capacity: getDateCapacityInfo(d, reservations) }))
+                  .filter((d) => !d.capacity.isSoldOut);
+                const priceInfo = getTourDisplayPrices(tour);
+                const hasLodging = tourHasLodging(tour);
+                const starsStr = Number(tour.hotel_stars) > 0 ? formatHotelStars(tour.hotel_stars) : '';
+                const dateBadgeLabel =
+                  openDatesList.length === 1
+                    ? formatShortTourDate(openDatesList[0].departure_date)
+                    : openDatesList.length > 1
+                    ? `${openDatesList.length} fechas disponibles`
+                    : 'Próximamente';
+                const allOpenHaveLimit =
+                  openDatesList.length > 0 && openDatesList.every((d) => d.capacity.hasLimit);
+                const totalRemainingSeats = allOpenHaveLimit
+                  ? openDatesList.reduce((sum, d) => sum + (d.capacity.availableSeats || 0), 0)
+                  : null;
+                const showUrgentSeatsOnCard =
+                  totalRemainingSeats !== null && totalRemainingSeats > 0 && totalRemainingSeats <= 8;
+
+                return (
+                  <div
+                    key={tour.id}
+                    className="tt-home-card tt-step-enter flex flex-col overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm"
+                    style={{ animationDelay: `${tourIdx * 70}ms` }}
+                  >
+                    <div className="relative h-56 w-full overflow-hidden bg-slate-100">
+                      <img
+                        src={getTourImage(tour)}
+                        alt={tour.title}
+                        className="tt-tour-photo h-full w-full object-cover"
+                        style={{ objectPosition: getTourImagePosition(tour) }}
+                      />
+                      {/* Degradado visual suave para realzar foto y legibilidad de etiquetas */}
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-0"
+                        style={{
+                          background:
+                            'linear-gradient(180deg, rgba(15, 23, 42, 0.42) 0%, rgba(15, 23, 42, 0.04) 45%, rgba(15, 23, 42, 0.24) 100%)',
+                        }}
+                      />
+                      <div className="absolute left-3 top-3 flex flex-wrap gap-1.5">
+                        {tour.transport_type && (
+                          <span className="rounded-full bg-slate-900/80 px-2.5 py-1 text-[10px] font-bold text-white backdrop-blur-sm">
+                            {tour.transport_type}
+                          </span>
+                        )}
+                        {hasLodging && (
+                          <span className="rounded-full bg-indigo-600/90 px-2.5 py-1 text-[10px] font-bold text-white backdrop-blur-sm">
+                            Con hospedaje
+                          </span>
+                        )}
+                        {priceInfo.hasMultiplePackages && (
+                          <span className="rounded-full bg-amber-500/95 px-2.5 py-1 text-[10px] font-extrabold text-slate-950">
+                            {priceInfo.packages.length} paquetes
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-1 flex-col p-5">
+                      <h3 className="text-xl font-black tracking-tight text-slate-900">
+                        {tour.title}
+                      </h3>
+                      {tour.description && (
+                        <p className="mt-1.5 line-clamp-2 text-sm text-slate-600">
+                          {tour.description}
+                        </p>
+                      )}
+
+                      {hasLodging && tour.hotel_name && (
+                        <p className="mt-2.5 text-xs font-bold text-indigo-900">
+                          Hotel: {tour.hotel_name}{' '}
+                          {starsStr && <span className="text-amber-500">{starsStr}</span>}
+                        </p>
+                      )}
+
+                      <div className="mt-auto pt-4">
+                        <div className="flex items-end justify-between gap-2 border-t border-slate-100 pt-3">
+                          <div>
+                            <span className="text-[11px] font-bold uppercase text-slate-400">
+                              Costo
+                            </span>
+                            <p className="text-2xl font-black text-blue-700">
+                              {formatMXN(priceInfo.primaryNormalPrice)}
+                            </p>
+                          </div>
+                          <div className="flex flex-col items-end gap-1">
+                            {showUrgentSeatsOnCard && (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-orange-100 px-2.5 py-0.5 text-[11px] font-extrabold text-orange-800">
+                                <span>🔥</span>
+                                <span>
+                                  {totalRemainingSeats === 1
+                                    ? '¡Último lugar!'
+                                    : `¡Últimos ${totalRemainingSeats} lugares!`}
+                                </span>
+                              </span>
+                            )}
+                            <span className="rounded-xl bg-slate-100 px-3 py-1.5 text-xs font-bold text-slate-700">
+                              {dateBadgeLabel}
+                            </span>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => handleSelectTour(tour)}
+                          className="mt-4 w-full rounded-2xl bg-blue-600 py-3.5 text-sm font-extrabold text-white shadow-sm transition hover:bg-blue-700"
+                          style={{ cursor: 'pointer' }}
+                        >
+                          Elegir este viaje →
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ==================================================================== */}
+      {/* PASO 2: FECHA Y CÓDIGO DE VIAJERO                                    */}
+      {/* ==================================================================== */}
+      {step === 2 && selectedTour && (
+        <div key="step-2" className="tt-step-enter space-y-5">
+          {/* Tarjeta resumen del viaje elegido */}
+          <div className="overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm">
+            <div className="grid sm:grid-cols-12">
+              <div className="h-44 sm:col-span-4 sm:h-auto">
+                <img
+                  src={getTourImage(selectedTour)}
+                  alt={selectedTour.title}
+                  className="h-full w-full object-cover"
+                  style={{ objectPosition: getTourImagePosition(selectedTour) }}
+                />
               </div>
-            )}
+              <div className="space-y-3 p-5 sm:col-span-8">
+                <div className="flex flex-wrap gap-1.5">
+                  <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-bold text-slate-700">
+                    Transporte: {selectedTour.transport_type || 'Autobús'}
+                  </span>
+                  {selectedTourHasLodging && selectedTour.hotel_name && (
+                    <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-[11px] font-bold text-indigo-900">
+                      {selectedTour.hotel_name}{' '}
+                      {Number(selectedTour.hotel_stars) > 0 && (
+                        <span className="text-amber-500">
+                          {formatHotelStars(selectedTour.hotel_stars)}
+                        </span>
+                      )}
+                    </span>
+                  )}
+                </div>
+                <h3 className="text-xl font-black text-slate-900">{selectedTour.title}</h3>
+                {selectedTour.description && (
+                  <p className="text-sm text-slate-600">{selectedTour.description}</p>
+                )}
+                {selectedTourHasLodging && selectedTour.hotel_address && (
+                  <p className="text-xs text-slate-500">
+                    <strong>Ubicación hotel:</strong> {selectedTour.hotel_address}
+                  </p>
+                )}
+                {selectedTourInclusions.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {selectedTourInclusions.map((inc, idx) => (
+                      <span
+                        key={idx}
+                        className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700"
+                      >
+                        ✓ {inc}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
 
-          {/* Selección de fecha activa con cupo en tiempo real */}
-          <div>
-            <label className="block text-sm font-bold text-slate-800">
-              Selecciona la fecha del viaje *
-            </label>
+          {/* Selección de fecha */}
+          <div className="space-y-3 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+            <div>
+              <h3 className="text-base font-black text-slate-900">
+                ¿En qué fecha deseas viajar? *
+              </h3>
+            </div>
+
             {availableDatesForTour.length > 0 ? (
-              <div className="mt-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              <div className="grid gap-3 sm:grid-cols-2">
                 {availableDatesForTour.map((dt) => {
                   const chosen = String(dt.id) === String(selectedDateId);
                   const cap = dt.capacity;
+                  const showUrgentBadge =
+                    cap.hasLimit && cap.availableSeats > 0 && cap.availableSeats <= 8;
                   return (
                     <button
                       key={dt.id}
                       type="button"
-                      disabled={cap.isSoldOut}
-                      onClick={() => setSelectedDateId(dt.id)}
-                      className={`rounded-xl border p-3 text-left text-sm transition ${
-                        cap.isSoldOut
-                          ? 'cursor-not-allowed border-slate-200 bg-slate-100 opacity-60'
-                          : chosen
-                          ? 'border-2 bg-blue-50/60'
-                          : 'border-slate-200 hover:bg-slate-50'
-                      }`}
-                      style={{
-                        borderColor: chosen && !cap.isSoldOut ? BRAND_INFO.colors.royalBlue : undefined,
+                      onClick={() => {
+                        setSelectedDateId(dt.id);
+                        setStepError('');
                       }}
+                      className={`rounded-2xl border-2 p-4 text-left transition ${
+                        chosen
+                          ? 'border-blue-600 bg-blue-50/50 shadow-sm'
+                          : 'border-slate-200 bg-white hover:border-slate-300'
+                      }`}
+                      style={{ cursor: 'pointer' }}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <p className="font-bold text-slate-900">{dt.departure_date}</p>
-                        {cap.hasLimit && (
-                          <span
-                            className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                              cap.isSoldOut
-                                ? 'bg-rose-100 text-rose-800'
-                                : cap.availableSeats <= 5
-                                ? 'bg-amber-100 text-amber-800'
-                                : 'bg-emerald-100 text-emerald-800'
-                            }`}
-                          >
-                            {cap.isSoldOut
-                              ? 'Agotado'
-                              : `${cap.availableSeats} lugar${cap.availableSeats === 1 ? '' : 'es'}`}
+                        <p className="text-base font-black text-slate-900">
+                          {formatDateES(dt.departure_date)}
+                        </p>
+                        {showUrgentBadge && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-orange-100 px-2.5 py-0.5 text-[11px] font-extrabold text-orange-800">
+                            <span>🔥</span>
+                            <span>
+                              {cap.availableSeats === 1
+                                ? '¡Último lugar!'
+                                : `¡Últimos ${cap.availableSeats} lugares!`}
+                            </span>
                           </span>
                         )}
                       </div>
-                      <p className="mt-0.5 text-xs text-slate-600">
-                        {dt.departure_time || 'Hora por confirmar'} ·{' '}
-                        {dt.departure_place || 'Salida por confirmar'}
+                      <p className="mt-1 text-xs font-semibold text-slate-700">
+                        Salida: {dt.departure_time || 'Hora por confirmar'}
+                      </p>
+                      {dt.return_date && (
+                        <p className="text-xs text-slate-500">
+                          Regreso aprox.: {formatDateES(dt.return_date)}
+                          {dt.return_time ? ` · ${dt.return_time}` : ''}
+                        </p>
+                      )}
+                      <p className="mt-1 text-[11px] text-slate-500">
+                        📍 {dt.departure_place || 'Parque Juárez (frente a Woolworth)'}
                       </p>
                     </button>
                   );
                 })}
               </div>
             ) : (
-              <p className="mt-1 text-sm text-slate-600">
+              <p className="text-sm text-slate-600">
                 Fecha programada: <strong>{selectedTour.departure_date || 'Por confirmar'}</strong>
               </p>
             )}
           </div>
 
-          {/* Código de viajero */}
-          <div className="rounded-xl bg-slate-50 p-4">
-            <label className="block text-xs font-extrabold uppercase tracking-wide text-slate-800">
-              INGRESA TU CÓDIGO DE VIAJERO - Solicítalo si ya has viajado anteriormente con Tours Tehuacán
-            </label>
-            <div className="mt-2 flex flex-wrap gap-2">
-              <input
-                type="text"
-                value={promoInput}
-                onChange={(e) => setPromoInput(e.target.value.toUpperCase())}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    handleApplyPromoCode();
-                  }
-                }}
-                placeholder="Ej. CLIENTE"
-                className="flex-1 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm uppercase"
-              />
-              <button
-                type="button"
-                onClick={handleApplyPromoCode}
-                className="rounded-xl px-4 py-2 text-sm font-bold text-white"
-                style={{ backgroundColor: BRAND_INFO.colors.royalBlue }}
-              >
-                Aplicar código
-              </button>
-              {appliedPromoCode && (
-                <button
-                  type="button"
-                  onClick={handleRemovePromoCode}
-                  className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100"
-                >
-                  Quitar
-                </button>
-              )}
-            </div>
-            {promoFeedback && (
-              <p
-                className={`mt-2 text-xs font-semibold ${
-                  promoFeedback.type === 'success' ? 'text-emerald-700' : 'text-red-600'
-                }`}
-              >
-                {promoFeedback.text}
-              </p>
-            )}
-          </div>
+        </div>
+      )}
 
-          {/* Selección de paquetes / asientos */}
-          {selectedTourHasMultiplePackages ? (
-            <div className="space-y-4">
-              <div>
-                <h3 className="text-sm font-extrabold text-slate-900">
-                  Elige los paquetes y lugares de tu reservación
-                </h3>
-                <p className="text-xs text-slate-600">
-                  Puedes combinar más de un paquete en esta misma reservación (por ejemplo, unos con entrada y otros solo transporte).
-                </p>
+      {/* ==================================================================== */}
+      {/* PASO 3: LUGARES, HOSPEDAJE, CÓDIGO DE VIAJERO Y DESGLOSE EN VIVO     */}
+      {/* ==================================================================== */}
+      {step === 3 && selectedTour && (
+        <div key="step-3" className="tt-step-enter space-y-5">
+          <div className="space-y-4 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+            <div>
+              <h3 className="text-lg font-black text-slate-900">
+                ¿Cuántos lugares deseas reservar?
+              </h3>
+              <p className="text-xs text-slate-500">
+                {selectedTourHasMultiplePackages
+                  ? 'Puedes elegir más de un paquete para este mismo tour'
+                  : 'Usa los botones − y + para elegir los lugares de adultos y niños.'}
+              </p>
+            </div>
+
+            {/* Pregunta de niños en piernas primero */}
+            <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="text-sm font-black text-slate-900">
+                    ¿Viajan niños de hasta 3 años en piernas?
+                  </p>
+                  <p className="text-xs text-slate-600">
+                    No pagan asiento (no se incluyen costos de entradas).
+                  </p>
+                </div>
+                <div className="flex gap-2">
+                  {['no', 'yes'].map((opt) => (
+                    <button
+                      key={opt}
+                      type="button"
+                      onClick={() => {
+                        setHasLapInfants(opt);
+                        setLapInfants(opt === 'no' ? 0 : Math.max(1, lapInfants));
+                      }}
+                      className={`rounded-xl px-4 py-2 text-xs font-extrabold transition ${
+                        hasLapInfants === opt
+                          ? 'bg-slate-900 text-white'
+                          : 'border border-slate-300 bg-white text-slate-700'
+                      }`}
+                    >
+                      {opt === 'no' ? 'No' : 'Sí'}
+                    </button>
+                  ))}
+                </div>
               </div>
 
+              {hasLapInfants === 'yes' && (
+                <div className="mt-3 flex items-center justify-between rounded-xl border border-slate-200 bg-white px-4 py-3">
+                  <span className="text-sm font-bold text-slate-800">Niños en piernas</span>
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setLapInfants(Math.max(1, lapInfants - 1))}
+                      className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-300 bg-slate-50 text-lg font-black text-slate-800"
+                    >
+                      −
+                    </button>
+                    <span className="w-7 text-center text-lg font-black text-slate-900">
+                      {lapInfants || 1}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setLapInfants((lapInfants || 1) + 1)}
+                      className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-600 text-lg font-black text-white"
+                    >
+                      +
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {selectedTourHasMultiplePackages ? (
               <div className="space-y-3">
                 {pricing.lines.map((line) => (
                   <div
                     key={line.package_id}
-                    className={`rounded-2xl border p-4 transition ${
-                      line.seats > 0 ? 'border-blue-400 bg-blue-50/30' : 'border-slate-200 bg-white'
+                    className={`rounded-2xl border-2 p-4 transition ${
+                      line.seats > 0
+                        ? 'border-blue-500 bg-blue-50/30'
+                        : 'border-slate-200 bg-white'
                     }`}
                   >
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div>
                         <div className="flex flex-wrap items-center gap-2">
-                          <p className="text-base font-extrabold text-slate-900">
+                          <p className="text-base font-black text-slate-900">
                             {line.package_name}
                           </p>
                           {selectedTourHasLodging && (
                             <span
-                              className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                              className={`rounded-full px-2.5 py-0.5 text-[10px] font-extrabold ${
                                 line.includes_lodging
                                   ? 'bg-indigo-100 text-indigo-800'
                                   : 'bg-slate-200 text-slate-700'
                               }`}
                             >
-                              {line.includes_lodging ? 'Incluye hospedaje' : 'Sin hospedaje'}
+                              {line.includes_lodging ? 'Con hospedaje' : 'Sin hospedaje'}
                             </span>
                           )}
                         </div>
                         <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-600">
                           <span>
                             Adulto:{' '}
-                            <strong className="text-slate-900">
-                              {formatMXN(line.adult_unit_price)}
-                            </strong>
-                            {pricing.appliesClientPrice && line.client_price < line.normal_price && (
-                              <span className="ml-1 text-emerald-700 font-semibold">
-                                (Precio cliente)
-                              </span>
+                            {line.has_adult_discount ? (
+                              <>
+                                <span className="mr-1 text-slate-400 line-through">
+                                  {formatMXN(line.regular_adult_unit_price)}
+                                </span>
+                                <strong className="text-emerald-700">
+                                  {formatMXN(line.effective_adult_unit_price)}
+                                </strong>
+                              </>
+                            ) : (
+                              <strong className="text-slate-900">
+                                {formatMXN(line.adult_unit_price)}
+                              </strong>
                             )}
                           </span>
                           <span>
-                            Niño (hasta 10 años):{' '}
-                            <strong className="text-slate-900">
-                              {formatMXN(line.child_unit_price)}
-                            </strong>
+                            Niños (10 años o menos):{' '}
+                            {line.has_child_discount ? (
+                              <>
+                                <span className="mr-1 text-slate-400 line-through">
+                                  {formatMXN(line.regular_child_unit_price)}
+                                </span>
+                                <strong className="text-emerald-700">
+                                  {formatMXN(line.effective_child_unit_price)}
+                                </strong>
+                              </>
+                            ) : (
+                              <strong className="text-slate-900">
+                                {formatMXN(line.child_unit_price)}
+                              </strong>
+                            )}
                           </span>
                           <span>
-                            Anticipo/asiento:{' '}
-                            <strong>{formatMXN(line.min_deposit_per_seat)}</strong>
+                            Anticipo: <strong>{formatMXN(line.min_deposit_per_seat)}</strong>
                           </span>
                         </div>
                       </div>
                       {line.seats > 0 && (
-                        <span className="rounded-lg bg-blue-100 px-2.5 py-1 text-xs font-extrabold text-blue-900">
-                          Subtotal: {formatMXN(line.subtotal)}
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          {line.regular_subtotal - line.effective_subtotal > 0.005 && (
+                            <span className="text-xs font-bold text-slate-400 line-through">
+                              {formatMXN(line.regular_subtotal)}
+                            </span>
+                          )}
+                          <span
+                            className={`rounded-xl px-3 py-1 text-xs font-extrabold text-white ${
+                              line.regular_subtotal - line.effective_subtotal > 0.005
+                                ? 'bg-emerald-600'
+                                : 'bg-blue-600'
+                            }`}
+                          >
+                            {formatMXN(line.effective_subtotal)}
+                          </span>
+                        </div>
                       )}
                     </div>
 
-                    <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                      <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-3 py-2">
-                        <span className="text-xs font-bold text-slate-700">Adultos</span>
-                        <div className="flex items-center gap-2">
+                    <div className="mt-3.5 grid gap-3 sm:grid-cols-2">
+                      <div className="flex items-center justify-between rounded-2xl border border-slate-200 bg-white px-4 py-3">
+                        <span className="text-sm font-bold text-slate-800">Adultos</span>
+                        <div className="flex items-center gap-3">
                           <button
                             type="button"
                             onClick={() =>
                               updatePackageCount(line.package_id, 'adults', line.adults - 1)
                             }
-                            className="rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-xs font-bold text-slate-800 hover:bg-slate-100"
+                            className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-300 bg-slate-50 text-lg font-black text-slate-800 hover:bg-slate-100"
                           >
-                            -
+                            −
                           </button>
-                          <span className="w-6 text-center text-sm font-extrabold text-slate-900">
+                          <span className="w-7 text-center text-lg font-black text-slate-900">
                             {line.adults}
                           </span>
                           <button
@@ -1563,28 +2416,31 @@ export default function ClientPortal({
                             onClick={() =>
                               updatePackageCount(line.package_id, 'adults', line.adults + 1)
                             }
-                            className="rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-xs font-bold text-slate-800 hover:bg-slate-100"
+                            className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-600 text-lg font-black text-white hover:bg-blue-700"
                           >
                             +
                           </button>
                         </div>
                       </div>
 
-                      <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-3 py-2">
-                        <span className="text-xs font-bold text-slate-700">
-                          Niños con asiento (≤10 años)
-                        </span>
-                        <div className="flex items-center gap-2">
+                      <div className="flex items-center justify-between rounded-2xl border border-slate-200 bg-white px-4 py-3">
+                        <div>
+                          <span className="block text-sm font-bold text-slate-800">
+                            Niños (10 años o menos)
+                          </span>
+                          <span className="text-[11px] text-slate-500">Ocupando asiento</span>
+                        </div>
+                        <div className="flex items-center gap-3">
                           <button
                             type="button"
                             onClick={() =>
                               updatePackageCount(line.package_id, 'children', line.children - 1)
                             }
-                            className="rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-xs font-bold text-slate-800 hover:bg-slate-100"
+                            className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-300 bg-slate-50 text-lg font-black text-slate-800 hover:bg-slate-100"
                           >
-                            -
+                            −
                           </button>
-                          <span className="w-6 text-center text-sm font-extrabold text-slate-900">
+                          <span className="w-7 text-center text-lg font-black text-slate-900">
                             {line.children}
                           </span>
                           <button
@@ -1592,7 +2448,7 @@ export default function ClientPortal({
                             onClick={() =>
                               updatePackageCount(line.package_id, 'children', line.children + 1)
                             }
-                            className="rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-xs font-bold text-slate-800 hover:bg-slate-100"
+                            className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-600 text-lg font-black text-white hover:bg-blue-700"
                           >
                             +
                           </button>
@@ -1602,334 +2458,261 @@ export default function ClientPortal({
                   </div>
                 ))}
               </div>
-
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-700">
-                {selectedTourHasLodging ? (
-                  <p>
-                    <strong>Política de menores con hospedaje:</strong> Menores de 10 años no pagan hospedaje (se descuenta{' '}
-                    <strong>{formatMXN(pricing.lodgingCostPerPerson)}</strong> del precio normal de cada paquete). Niños de hasta 3 años en piernas no pagan asiento, pero sí cuentan dentro del máximo de 4 personas por habitación.
-                  </p>
-                ) : (
-                  <p>
-                    <strong>Política de menores:</strong> Niños de hasta 10 años ocupando asiento pagan precio de cliente. Niños de hasta 3 años viajando en piernas no pagan asiento (no se incluyen costos de entradas).
-                  </p>
-                )}
-              </div>
-            </div>
-          ) : (
-            <div className="space-y-4">
-              <div className="grid gap-4 sm:grid-cols-2">
-                <div>
-                  <label className="block text-sm font-bold text-slate-800">
-                    Asientos de adulto
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={singlePkgCount.adults}
-                    onChange={(e) =>
-                      singlePkg &&
-                      updatePackageCount(singlePkg.id, 'adults', e.target.value)
-                    }
-                    className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm"
-                  />
+            ) : (
+              <div className="space-y-4">
+                {/* Adultos con botones táctiles grandes */}
+                <div className="flex items-center justify-between rounded-2xl border border-slate-200 bg-slate-50 px-5 py-4">
+                  <div>
+                    <p className="text-base font-black text-slate-900">Adultos</p>
+                    <p className="text-xs text-slate-600">
+                      {pricing.lines[0]?.has_adult_discount ? (
+                        <>
+                          <span className="mr-1.5 text-slate-400 line-through">
+                            {formatMXN(pricing.lines[0].regular_adult_unit_price)}
+                          </span>
+                          <strong className="text-emerald-700">
+                            {formatMXN(pricing.lines[0].effective_adult_unit_price)}
+                          </strong>{' '}
+                          por persona
+                        </>
+                      ) : (
+                        `${formatMXN(pricing.adultUnitPrice)} por persona`
+                      )}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        singlePkg &&
+                        updatePackageCount(singlePkg.id, 'adults', singlePkgCount.adults - 1)
+                      }
+                      className="flex h-11 w-11 items-center justify-center rounded-xl border border-slate-300 bg-white text-xl font-black text-slate-800 hover:bg-slate-100"
+                    >
+                      −
+                    </button>
+                    <span className="w-8 text-center text-xl font-black text-slate-900">
+                      {singlePkgCount.adults}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        singlePkg &&
+                        updatePackageCount(singlePkg.id, 'adults', singlePkgCount.adults + 1)
+                      }
+                      className="flex h-11 w-11 items-center justify-center rounded-xl bg-blue-600 text-xl font-black text-white hover:bg-blue-700"
+                    >
+                      +
+                    </button>
+                  </div>
                 </div>
 
-                <div>
-                  <label className="block text-sm font-bold text-slate-800">
-                    ¿Viajan niños ocupando asiento?
-                  </label>
-                  <div className="mt-2 flex gap-4 text-sm">
-                    <label className="flex items-center gap-1.5">
-                      <input
-                        type="radio"
-                        name="hasChildSeats"
-                        value="no"
-                        checked={hasChildSeats === 'no'}
-                        onChange={() => {
-                          setHasChildSeats('no');
-                          if (singlePkg) updatePackageCount(singlePkg.id, 'children', 0);
-                        }}
-                      />
-                      No
-                    </label>
-                    <label className="flex items-center gap-1.5">
-                      <input
-                        type="radio"
-                        name="hasChildSeats"
-                        value="yes"
-                        checked={hasChildSeats === 'yes'}
-                        onChange={() => {
-                          setHasChildSeats('yes');
-                          if (singlePkg) {
+                {/* Niños ocupando asiento */}
+                <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <p className="text-sm font-black text-slate-900">
+                        ¿Viajan niños (10 años o menos) ocupando asiento?
+                      </p>
+                      <p className="text-xs text-slate-600">
+                        {selectedTourHasLodging && singlePkg?.includes_lodging !== false
+                          ? `Niños (10 años o menos) no pagan hospedaje: ${formatMXN(pricing.childUnitPrice)}`
+                          : `Tarifa niños (10 años o menos): ${formatMXN(pricing.childUnitPrice)}`}
+                      </p>
+                    </div>
+                    <div className="flex gap-2">
+                      {['no', 'yes'].map((opt) => (
+                        <button
+                          key={opt}
+                          type="button"
+                          onClick={() => {
+                            setHasChildSeats(opt);
+                            if (singlePkg) {
+                              updatePackageCount(
+                                singlePkg.id,
+                                'children',
+                                opt === 'no'
+                                  ? 0
+                                  : singlePkgCount.children > 0
+                                  ? singlePkgCount.children
+                                  : 1
+                              );
+                            }
+                          }}
+                          className={`rounded-xl px-4 py-2 text-xs font-extrabold transition ${
+                            hasChildSeats === opt
+                              ? 'bg-slate-900 text-white'
+                              : 'border border-slate-300 bg-white text-slate-700'
+                          }`}
+                        >
+                          {opt === 'no' ? 'No' : 'Sí'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {hasChildSeats === 'yes' && singlePkg && (
+                    <div className="mt-3 flex items-center justify-between rounded-xl border border-slate-200 bg-white px-4 py-3">
+                      <span className="text-sm font-bold text-slate-800">
+                        Niños (10 años o menos) con asiento
+                      </span>
+                      <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() =>
                             updatePackageCount(
                               singlePkg.id,
                               'children',
-                              singlePkgCount.children > 0 ? singlePkgCount.children : 1
-                            );
+                              Math.max(1, singlePkgCount.children - 1)
+                            )
                           }
-                        }}
-                      />
-                      Sí
-                    </label>
-                  </div>
+                          className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-300 bg-slate-50 text-lg font-black text-slate-800"
+                        >
+                          −
+                        </button>
+                        <span className="w-7 text-center text-lg font-black text-slate-900">
+                          {singlePkgCount.children || 1}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updatePackageCount(
+                              singlePkg.id,
+                              'children',
+                              (singlePkgCount.children || 1) + 1
+                            )
+                          }
+                          className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-600 text-lg font-black text-white"
+                        >
+                          +
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
-              </div>
-
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm text-slate-700">
-                {selectedTourHasLodging && singlePkg?.includes_lodging !== false ? (
-                  <p className="font-medium text-slate-900">
-                    Menores de 10 años ocupando asiento NO pagan hospedaje: pagan{' '}
-                    <strong>{formatMXN(pricing.childUnitPrice)}</strong> (precio normal{' '}
-                    {formatMXN(pricing.normalPrice)} − hospedaje{' '}
-                    {formatMXN(pricing.lodgingCostPerPerson)}). Niños de hasta 3 años viajando en piernas no pagan asiento (no incluye entradas), pero sí cuentan dentro del máximo de 4 personas por habitación.
-                  </p>
-                ) : (
-                  <p className="font-medium text-slate-900">
-                    Niños de hasta 10 años ocupando asiento pagan{' '}
-                    <strong>{formatMXN(pricing.childUnitPrice)}</strong>. Niños de hasta 3 años viajando en piernas no pagan (no se incluyen costos de entradas).
-                  </p>
-                )}
-
-                {hasChildSeats === 'yes' && singlePkg && (
-                  <div className="mt-3 max-w-xs">
-                    <label className="block text-xs font-bold uppercase text-slate-700">
-                      ¿Cuántos niños ocupan asiento?
-                    </label>
-                    <input
-                      type="number"
-                      min={1}
-                      value={singlePkgCount.children || 1}
-                      onChange={(e) =>
-                        updatePackageCount(
-                          singlePkg.id,
-                          'children',
-                          Math.max(1, Number(e.target.value) || 1)
-                        )
-                      }
-                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-                    />
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* Niños en piernas (aplica para todos los viajes) */}
-          <div className="rounded-xl border border-slate-200 p-4">
-            <label className="block text-sm font-bold text-slate-800">
-              ¿Viajan niños de hasta 3 años en piernas?
-            </label>
-            <div className="mt-2 flex items-center gap-6 text-sm">
-              <label className="flex items-center gap-1.5">
-                <input
-                  type="radio"
-                  name="hasLapInfants"
-                  value="no"
-                  checked={hasLapInfants === 'no'}
-                  onChange={() => {
-                    setHasLapInfants('no');
-                    setLapInfants(0);
-                  }}
-                />
-                No
-              </label>
-              <label className="flex items-center gap-1.5">
-                <input
-                  type="radio"
-                  name="hasLapInfants"
-                  value="yes"
-                  checked={hasLapInfants === 'yes'}
-                  onChange={() => {
-                    setHasLapInfants('yes');
-                    setLapInfants((prev) => (prev > 0 ? prev : 1));
-                  }}
-                />
-                Sí
-              </label>
-            </div>
-            {hasLapInfants === 'yes' && (
-              <div className="mt-3 max-w-xs">
-                <label className="block text-xs font-bold uppercase text-slate-700">
-                  ¿Cuántos niños viajan en piernas?
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  value={lapInfants}
-                  onChange={(e) => setLapInfants(Math.max(1, Number(e.target.value) || 1))}
-                  className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
-                />
               </div>
             )}
           </div>
 
-          {/* Aviso breve si el tour tiene hospedaje pero el cliente eligió únicamente paquetes sin hospedaje */}
-          {selectedTourHasLodging && totalPaidSeats > 0 && !hasActiveLodging && (
-            <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700">
-              <strong>Hospedaje:</strong> Tu selección actual corresponde únicamente a paquetes{' '}
-              <strong>sin hospedaje</strong>, por lo que no requiere asignar habitaciones.
-            </div>
-          )}
-
-          {/* Acomodo de habitaciones (solo para quienes eligieron paquetes con hospedaje) */}
+          {/* Acomodo de habitaciones (auto-ajustable de 1 a 4 personas; 1 adulto puede elegir privada) */}
           {hasActiveLodging && (
-            <div className="space-y-3 rounded-2xl border-2 border-indigo-200 bg-indigo-50/40 p-5">
+            <div className="space-y-4 rounded-3xl border-2 border-indigo-200 bg-indigo-50/40 p-5 shadow-sm sm:p-6">
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <div>
-                  <h3 className="text-base font-extrabold text-slate-900">
+                  <h3 className="text-base font-black text-slate-900">
                     Hospedaje y acomodo de habitaciones
                   </h3>
                   <p className="mt-0.5 text-xs text-slate-600">
-                    Habitaciones con 2 camas matrimoniales: <strong>mínimo 2 personas</strong> y{' '}
-                    <strong>máximo 4 personas por habitación</strong> (contando adultos, niños con asiento y niños de hasta 3 años en piernas en paquetes con hospedaje). El costo de cada habitación privada se cubre con <strong>2 adultos</strong>.
+                    Máximo de 4 personas por habitación, incluyendo niños.
                   </p>
                 </div>
-                <span className="rounded-full bg-indigo-100 px-3 py-1 text-xs font-bold text-indigo-900">
-                  Viajeros con hospedaje: {totalPeopleForRooms}
+                <span className="rounded-full bg-indigo-100 px-3 py-1 text-xs font-extrabold text-indigo-900">
+                  {totalPeopleForRooms} viajero{totalPeopleForRooms === 1 ? '' : 's'}
                 </span>
               </div>
 
-              {singleAdultPolicy === 'solo_shared_only' ? (
-                <div className="rounded-xl border border-blue-200 bg-blue-50 p-4 text-xs text-blue-950">
-                  <p className="text-sm font-extrabold text-blue-900">
-                    Aviso sobre habitación compartida (1 adulto)
-                  </p>
-                  <p className="mt-1 leading-relaxed">
-                    El cupo mínimo por habitación es de <strong>2 personas</strong>, por lo que al viajar solo(a) es probable que tengas que <strong>compartir habitación con otra persona del mismo género, en camas separadas</strong>.
-                  </p>
-                </div>
-              ) : singleAdultPolicy === 'shared_or_private' ? (
-                <div className="space-y-3">
-                  <div className="rounded-xl border border-blue-200 bg-blue-50 p-3.5 text-xs text-blue-950">
-                    <p className="font-bold text-blue-900">
-                      Aviso de hospedaje (1 adulto con menor)
+              {singleAdultPolicy === 'shared_or_private' ? (
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    onClick={() => setSingleAdultRoomMode('shared')}
+                    className={`rounded-2xl border-2 p-4 text-left text-xs transition ${
+                      singleAdultRoomMode === 'shared'
+                        ? 'border-blue-600 bg-white shadow-sm'
+                        : 'border-slate-200 bg-white/80'
+                    }`}
+                    style={{ cursor: 'pointer' }}
+                  >
+                    <p className="font-black text-slate-900">
+                      Habitación compartida ($0.00 extra)
                     </p>
-                    <p className="mt-0.5 leading-relaxed">
-                      El cupo mínimo por habitación es de <strong>2 adultos</strong>, por lo que es probable que tengas que <strong>compartir habitación con otra persona del mismo género, en camas separadas</strong>. Si lo prefieres, puedes cubrir la diferencia de hospedaje para asegurar una <strong>habitación privada</strong>.
+                    <p className="mt-1 text-slate-600">
+                      Posibilidad de compartir habitación con otra persona del mismo género, en camas separadas.
                     </p>
-                  </div>
-
-                  <div className="grid gap-2.5 sm:grid-cols-2">
-                    <label
-                      className={`flex cursor-pointer items-start gap-2.5 rounded-xl border-2 p-3.5 text-xs transition ${
-                        singleAdultRoomMode === 'shared'
-                          ? 'border-blue-600 bg-white shadow-sm'
-                          : 'border-slate-200 bg-white/70 hover:bg-white'
-                      }`}
-                    >
-                      <input
-                        type="radio"
-                        name="singleAdultRoomMode"
-                        value="shared"
-                        checked={singleAdultRoomMode === 'shared'}
-                        onChange={() => setSingleAdultRoomMode('shared')}
-                        className="mt-0.5"
-                      />
-                      <div>
-                        <p className="font-bold text-slate-900">
-                          Habitación compartida ($0.00 extra)
-                        </p>
-                        <p className="mt-0.5 text-[11px] text-slate-600">
-                          Posibilidad de compartir habitación con otra persona del mismo género, en camas separadas.
-                        </p>
-                      </div>
-                    </label>
-
-                    <label
-                      className={`flex cursor-pointer items-start gap-2.5 rounded-xl border-2 p-3.5 text-xs transition ${
-                        singleAdultRoomMode === 'private'
-                          ? 'border-indigo-600 bg-white shadow-sm'
-                          : 'border-slate-200 bg-white/70 hover:bg-white'
-                      }`}
-                    >
-                      <input
-                        type="radio"
-                        name="singleAdultRoomMode"
-                        value="private"
-                        checked={singleAdultRoomMode === 'private'}
-                        onChange={() => setSingleAdultRoomMode('private')}
-                        className="mt-0.5"
-                      />
-                      <div>
-                        <p className="font-bold text-slate-900">
-                          Habitación privada (+{formatMXN(pricing.lodgingCostPerPerson)})
-                        </p>
-                        <p className="mt-0.5 text-[11px] text-slate-600">
-                          Paga la diferencia de hospedaje de 1 persona para tener habitación privada exclusiva para ustedes.
-                        </p>
-                      </div>
-                    </label>
-                  </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSingleAdultRoomMode('private')}
+                    className={`rounded-2xl border-2 p-4 text-left text-xs transition ${
+                      singleAdultRoomMode === 'private'
+                        ? 'border-indigo-600 bg-white shadow-sm'
+                        : 'border-slate-200 bg-white/80'
+                    }`}
+                    style={{ cursor: 'pointer' }}
+                  >
+                    <p className="font-black text-slate-900">
+                      Habitación privada (+{formatMXN(pricing.lodgingCostPerPerson)})
+                    </p>
+                    <p className="mt-1 text-slate-600">
+                      Habitación exclusiva. No se comparte con nadie más.
+                    </p>
+                  </button>
                 </div>
-              ) : totalPeopleForRooms < 2 ? (
-                <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950">
-                  <p className="font-bold">
-                    {roomValidation.error || 'Selecciona al menos 1 asiento de adulto para continuar.'}
-                  </p>
+              ) : peopleTotals.lodgingAdults === 0 ? (
+                <div className="rounded-2xl border border-amber-300 bg-amber-50 p-3.5 text-xs font-bold text-amber-900">
+                  {roomValidation.error || 'Selecciona al menos 1 asiento de adulto.'}
                 </div>
               ) : (
                 <>
-                  <div className="space-y-2.5">
-                    {roomArrangement.map((room, idx) => (
-                      <div
-                        key={idx}
-                        className="rounded-xl border border-slate-200 bg-white p-3.5 text-xs shadow-sm"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div>
-                            <p className="text-sm font-bold text-slate-900">
-                              Habitación {idx + 1} · {getRoomTypeLabel(room.occupancy)}
-                            </p>
-                            <p className="text-[11px] text-slate-500">
-                              2 camas matrimoniales · mínimo 2, máximo 4 personas
-                            </p>
-                          </div>
-
-                          <div className="flex items-center gap-2">
-                            <span className="text-[11px] font-semibold text-slate-600">
-                              Personas:
-                            </span>
-                            <button
-                              type="button"
-                              disabled={room.occupancy <= 2}
-                              onClick={() => handleRoomOccupancyChange(idx, room.occupancy - 1)}
-                              className="rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 font-bold text-slate-800 disabled:opacity-40"
-                            >
-                              -
-                            </button>
-                            <span className="w-6 text-center text-sm font-extrabold text-slate-900">
-                              {room.occupancy}
-                            </span>
-                            <button
-                              type="button"
-                              disabled={room.occupancy >= 4}
-                              onClick={() => handleRoomOccupancyChange(idx, room.occupancy + 1)}
-                              className="rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 font-bold text-slate-800 disabled:opacity-40"
-                            >
-                              +
-                            </button>
-                            {roomArrangement.length > roomValidation.minRooms && (
+                  <div className="space-y-3">
+                    {roomArrangement.map((room, idx) => {
+                      const canMinus = canAdjustRoomOccupancy(roomArrangement, idx, -1);
+                      const canPlus = canAdjustRoomOccupancy(roomArrangement, idx, 1);
+                      return (
+                        <div
+                          key={idx}
+                          className="rounded-2xl border border-slate-200 bg-white p-4 text-xs shadow-sm"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <p className="text-sm font-black text-slate-900">
+                                Habitación {idx + 1} · {getRoomTypeLabel(room.occupancy)}
+                              </p>
+                              <p className="text-[11px] text-slate-500">
+                                Máximo 4 personas por habitación, incluyendo niños
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-2">
                               <button
                                 type="button"
-                                onClick={() => handleRemoveRoom(idx)}
-                                className="rounded-lg bg-rose-100 px-2 py-1 font-semibold text-rose-800 hover:bg-rose-200"
+                                disabled={!canMinus}
+                                onClick={() => handleAdjustRoomAuto(idx, -1)}
+                                className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-300 bg-slate-50 text-base font-black text-slate-800 disabled:opacity-35"
                               >
-                                Quitar
+                                −
                               </button>
-                            )}
+                              <span className="w-6 text-center text-base font-black text-slate-900">
+                                {room.occupancy}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={!canPlus}
+                                onClick={() => handleAdjustRoomAuto(idx, 1)}
+                                className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600 text-base font-black text-white disabled:opacity-35"
+                              >
+                                +
+                              </button>
+                              {roomArrangement.length > roomValidation.minRooms && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveRoom(idx)}
+                                  className="rounded-xl bg-rose-100 px-2.5 py-2 text-[11px] font-bold text-rose-800"
+                                >
+                                  Quitar
+                                </button>
+                              )}
+                            </div>
                           </div>
+                          <input
+                            type="text"
+                            value={room.notes || ''}
+                            onChange={(e) => handleRoomNoteChange(idx, e.target.value)}
+                            placeholder="Opcional: ¿quiénes se quedan en esta habitación?"
+                            className="mt-3 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs"
+                          />
                         </div>
-
-                        <input
-                          type="text"
-                          value={room.notes || ''}
-                          onChange={(e) => handleRoomNoteChange(idx, e.target.value)}
-                          placeholder="Opcional: ¿quiénes se quedan en esta habitación? (Ej. Juan, María y bebé)"
-                          className="mt-2.5 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs"
-                        />
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1937,43 +2720,25 @@ export default function ClientPortal({
                       <button
                         type="button"
                         onClick={handleAddRoom}
-                        className="rounded-xl border border-indigo-300 bg-white px-3.5 py-1.5 text-xs font-bold text-indigo-800 hover:bg-indigo-50"
+                        className="rounded-xl border border-indigo-300 bg-white px-3.5 py-2 text-xs font-bold text-indigo-800 hover:bg-indigo-50"
+                        style={{ cursor: 'pointer' }}
                       >
-                        + Agregar otra habitación (hasta {roomValidation.maxRooms})
+                        + Agregar otra habitación
                       </button>
                     ) : (
                       <span className="text-[11px] text-slate-500">
-                        Máximo {roomValidation.maxRooms} habitación(es) para {totalPeopleForRooms} personas.
+                        Máximo {roomValidation.maxRooms} habitación(es).
                       </span>
                     )}
-
-                    <span
-                      className={`rounded-full px-3 py-1 text-xs font-bold ${
-                        roomValidation.valid
-                          ? 'bg-emerald-100 text-emerald-800'
-                          : 'bg-amber-100 text-amber-800'
-                      }`}
-                    >
-                      {roomValidation.valid
-                        ? `✓ Acomodo listo: ${roomValidation.assignedPeople}/${totalPeopleForRooms} personas`
-                        : `Acomodadas: ${roomValidation.assignedPeople}/${totalPeopleForRooms}`}
+                    <span className="rounded-full bg-emerald-100 px-3 py-1 text-xs font-extrabold text-emerald-800">
+                      ✓ Acomodadas: {roomValidation.assignedPeople}/{totalPeopleForRooms}
                     </span>
                   </div>
 
-                  {!roomValidation.valid && roomValidation.error && (
-                    <p className="text-xs font-semibold text-amber-800">{roomValidation.error}</p>
-                  )}
-
                   {roomValidation.valid && pricing.extraLodgingAmount > 0 && (
-                    <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950">
-                      <p className="font-bold">
-                        Cargo adicional por hospedaje: +{formatMXN(pricing.extraLodgingAmount)}
-                      </p>
-                      <p className="mt-0.5">
-                        {pricing.extraLodgingShares % 2 === 0
-                          ? `Cada habitación se cubre con 2 adultos con hospedaje (tus ${pricing.lodgingAdults} adulto(s) con hospedaje cubren ${pricing.coveredFullRooms} habitación${pricing.coveredFullRooms === 1 ? '' : 'es'}). Al requerir ${pricing.roomsCount} habitación${pricing.roomsCount === 1 ? '' : 'es'}, se agrega ${pricing.extraLodgingLabel}.`
-                          : `Cada habitación se cubre con 2 adultos con hospedaje (se requieren ${pricing.requiredAdultShares} lugares de hospedaje para ${pricing.roomsCount} habitación${pricing.roomsCount === 1 ? '' : 'es'} y llevas ${pricing.lodgingAdults} adulto(s) con hospedaje). Se agrega ${pricing.extraLodgingLabel}.`}
-                      </p>
+                    <div className="rounded-2xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950">
+                      <strong>Cargo adicional por hospedaje:</strong> {pricing.extraLodgingLabel} (+
+                      {formatMXN(pricing.extraLodgingAmount)}).
                     </div>
                   )}
                 </>
@@ -1981,378 +2746,1042 @@ export default function ClientPortal({
             </div>
           )}
 
-          {/* Desglose, total, anticipo mínimo y cuenta bancaria */}
-          <div className="rounded-2xl border border-slate-200 bg-slate-50 p-5">
-            <h3 className="text-base font-extrabold text-slate-900">Desglose de tu reservación</h3>
-            <div className="mt-3 space-y-1.5 text-sm text-slate-700">
-              {selectedTourHasMultiplePackages ? (
-                pricing.activeLines.length > 0 ? (
+          {/* Código de viajero justo antes del desglose para ver el descuento al instante */}
+          <div className="space-y-3 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+            <div>
+              <h3 className="text-sm font-black text-slate-900">
+                ¿Tienes un código de viajero? (opcional)
+              </h3>
+              <p className="text-xs text-slate-500">
+                Ingrésalo aquí para aplicar tu precio especial y ver tu descuento al instante abajo.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="text"
+                value={promoInput}
+                onChange={(e) => setPromoInput(e.target.value.toUpperCase().replace(/\s+/g, ''))}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleApplyPromoCode(false);
+                  }
+                }}
+                placeholder="Ej. CLIENTE"
+                className="min-w-[180px] flex-1 rounded-xl border border-slate-300 bg-slate-50 px-4 py-2.5 font-mono text-sm font-bold uppercase focus:border-blue-500 focus:bg-white focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => handleApplyPromoCode(false)}
+                className="rounded-xl bg-slate-900 px-5 py-2.5 text-xs font-extrabold text-white hover:bg-slate-800"
+                style={{ cursor: 'pointer' }}
+              >
+                Aplicar código
+              </button>
+              {appliedPromoCode && (
+                <button
+                  type="button"
+                  onClick={handleRemovePromoCode}
+                  className="rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                >
+                  Quitar
+                </button>
+              )}
+            </div>
+            {promoFeedback && (
+              <p
+                className={`rounded-xl px-3 py-2 text-xs font-bold ${
+                  promoFeedback.type === 'success'
+                    ? 'bg-emerald-50 text-emerald-800'
+                    : 'bg-rose-50 text-rose-700'
+                }`}
+              >
+                {promoFeedback.text}
+              </p>
+            )}
+          </div>
+
+          {/* Desglose completo en tiempo real en el Paso 3 */}
+          {totalPaidSeats > 0 && (
+            <div className="space-y-3 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-base font-black text-slate-900">Desglose de tu reservación</h3>
+                {pricing.totalPromoSavings > 0 && (
+                  <span className="rounded-full bg-emerald-100 px-3 py-1 text-xs font-extrabold text-emerald-800">
+                    🎉 ¡Ahorras {formatMXN(pricing.totalPromoSavings)}!
+                  </span>
+                )}
+              </div>
+              <div className="space-y-2 text-sm text-slate-700">
+                {selectedTourHasMultiplePackages ? (
                   pricing.activeLines.map((line) => (
-                    <div key={line.package_id} className="space-y-1 border-b border-slate-200/70 pb-1.5">
-                      <p className="text-xs font-bold uppercase tracking-wide text-slate-500">
+                    <div key={line.package_id} className="space-y-1 border-b border-slate-100 pb-2">
+                      <p className="text-xs font-extrabold uppercase text-slate-500">
                         {line.package_name}
                       </p>
                       {line.adults > 0 && (
-                        <div className="flex justify-between">
+                        <div className="flex items-baseline justify-between gap-2">
                           <span>
-                            Adultos ({line.adults} × {formatMXN(line.adult_unit_price)})
+                            Adultos ({line.adults} ×{' '}
+                            {line.has_adult_discount ? (
+                              <>
+                                <span className="mr-1 text-slate-400 line-through">
+                                  {formatMXN(line.regular_adult_unit_price)}
+                                </span>
+                                <strong className="text-emerald-700">
+                                  {formatMXN(line.effective_adult_unit_price)}
+                                </strong>
+                              </>
+                            ) : (
+                              formatMXN(line.adult_unit_price)
+                            )}
+                            )
                           </span>
-                          <span className="font-semibold">{formatMXN(line.adults_subtotal)}</span>
+                          <span className="shrink-0 font-bold">
+                            {formatMXN(line.adults * line.effective_adult_unit_price)}
+                          </span>
                         </div>
                       )}
                       {line.children > 0 && (
-                        <div className="flex justify-between">
+                        <div className="flex items-baseline justify-between gap-2">
                           <span>
-                            Niños con asiento ({line.children} × {formatMXN(line.child_unit_price)})
+                            Niños (10 años o menos) ({line.children} ×{' '}
+                            {line.has_child_discount ? (
+                              <>
+                                <span className="mr-1 text-slate-400 line-through">
+                                  {formatMXN(line.regular_child_unit_price)}
+                                </span>
+                                <strong className="text-emerald-700">
+                                  {formatMXN(line.effective_child_unit_price)}
+                                </strong>
+                              </>
+                            ) : (
+                              formatMXN(line.child_unit_price)
+                            )}
+                            )
                           </span>
-                          <span className="font-semibold">{formatMXN(line.children_subtotal)}</span>
+                          <span className="shrink-0 font-bold">
+                            {formatMXN(line.children * line.effective_child_unit_price)}
+                          </span>
                         </div>
                       )}
                     </div>
                   ))
                 ) : (
-                  <p className="text-xs text-slate-500">
-                    Selecciona al menos 1 lugar en alguno de los paquetes disponibles.
+                  <>
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span>
+                        Adultos ({pricing.adults} ×{' '}
+                        {pricing.lines[0]?.has_adult_discount ? (
+                          <>
+                            <span className="mr-1 text-slate-400 line-through">
+                              {formatMXN(pricing.lines[0].regular_adult_unit_price)}
+                            </span>
+                            <strong className="text-emerald-700">
+                              {formatMXN(pricing.lines[0].effective_adult_unit_price)}
+                            </strong>
+                          </>
+                        ) : (
+                          formatMXN(pricing.adultUnitPrice)
+                        )}
+                        )
+                      </span>
+                      <span className="shrink-0 font-bold">
+                        {formatMXN(
+                          pricing.adults *
+                            (pricing.lines[0]?.effective_adult_unit_price ?? pricing.adultUnitPrice)
+                        )}
+                      </span>
+                    </div>
+                    {pricing.children > 0 && (
+                      <div className="flex items-baseline justify-between gap-2">
+                        <span>
+                          Niños (10 años o menos) ({pricing.children} ×{' '}
+                          {pricing.lines[0]?.has_child_discount ? (
+                            <>
+                              <span className="mr-1 text-slate-400 line-through">
+                                {formatMXN(pricing.lines[0].regular_child_unit_price)}
+                              </span>
+                              <strong className="text-emerald-700">
+                                {formatMXN(pricing.lines[0].effective_child_unit_price)}
+                              </strong>
+                            </>
+                          ) : (
+                            formatMXN(pricing.childUnitPrice)
+                          )}
+                          )
+                        </span>
+                        <span className="shrink-0 font-bold">
+                          {formatMXN(
+                            pricing.children *
+                              (pricing.lines[0]?.effective_child_unit_price ?? pricing.childUnitPrice)
+                          )}
+                        </span>
+                      </div>
+                    )}
+                  </>
+                )}
+
+                {pricing.infants > 0 && (
+                  <div className="flex justify-between text-slate-500">
+                    <span>Menor en piernas ({pricing.infants})</span>
+                    <span>{formatMXN(0)}</span>
+                  </div>
+                )}
+
+                {hasActiveLodging && pricing.extraLodgingAmount > 0 && (
+                  <div className="flex justify-between font-bold text-amber-800">
+                    <span>Hospedaje adicional ({pricing.extraLodgingLabel})</span>
+                    <span>+{formatMXN(pricing.extraLodgingAmount)}</span>
+                  </div>
+                )}
+
+                {pricing.totalPromoSavings > 0 && (
+                  <div className="flex items-center justify-between rounded-2xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-sm font-extrabold text-emerald-800">
+                    <span>Descuento aplicado ({appliedPromoCode})</span>
+                    <span className="text-base">−{formatMXN(pricing.totalPromoSavings)}</span>
+                  </div>
+                )}
+
+                <div className="flex items-end justify-between border-t border-slate-200 pt-3">
+                  <div>
+                    <span className="block text-base font-black text-slate-900">
+                      {pricing.totalPromoSavings > 0 ? 'Nuevo total' : 'Total'} ({pricing.totalSeats}{' '}
+                      asiento{pricing.totalSeats === 1 ? '' : 's'})
+                    </span>
+                  </div>
+                  <div className="text-right">
+                    {pricing.totalPromoSavings > 0 && (
+                      <span className="block text-xs font-bold text-slate-400 line-through">
+                        {formatMXN(pricing.totalBeforePromo)}
+                      </span>
+                    )}
+                    <span
+                      className={`text-xl font-black ${
+                        pricing.totalPromoSavings > 0 ? 'text-emerald-700' : 'text-slate-900'
+                      }`}
+                    >
+                      {formatMXN(pricing.totalAmount)}
+                    </span>
+                  </div>
+                </div>
+
+                {pricing.minDepositTotal > 0 && (
+                  <div className="flex items-center justify-between rounded-2xl bg-amber-500 px-4 py-2.5 text-xs font-black text-slate-950 sm:text-sm">
+                    <span>Anticipo mínimo para apartar:</span>
+                    <span>{formatMXN(pricing.minDepositTotal)}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ==================================================================== */}
+      {/* PASO 4: DATOS DE LOS VIAJEROS (SIN CURP)                             */}
+      {/* ==================================================================== */}
+      {step === 4 && selectedTour && (
+        <div key="step-4" className="tt-step-enter space-y-5">
+          <div className="space-y-4 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+            <div>
+              <h3 className="text-lg font-black text-slate-900">Datos del titular</h3>
+              <p className="text-xs text-slate-500">
+                Usaremos estos datos para tu contrato, seguro de viajero y avisos de confirmación.
+              </p>
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-extrabold text-slate-700">
+                  Nombre completo del titular *
+                </label>
+                <input
+                  type="text"
+                  value={holderName}
+                  onChange={(e) => setHolderName(e.target.value)}
+                  onBlur={() => {
+                    if (holderName.trim() && attendeeNames.length > 0 && !attendeeNames[0]?.trim()) {
+                      handleAttendeeNameChange(0, holderName.trim());
+                    }
+                  }}
+                  placeholder="Nombre y apellidos completos"
+                  className="mt-1.5 w-full rounded-xl border border-slate-300 px-4 py-3 text-sm"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-extrabold text-slate-700">
+                  Número de WhatsApp (10 dígitos) *
+                </label>
+                <input
+                  type="tel"
+                  value={phone}
+                  onChange={(e) => setPhone(e.target.value)}
+                  placeholder="Ej. 2381234567"
+                  className="mt-1.5 w-full rounded-xl border border-slate-300 px-4 py-3 text-sm"
+                />
+                <p className="mt-1 text-[11px] font-medium text-emerald-700">
+                  Usaremos este número para agregarte al grupo de WhatsApp del viaje.
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-extrabold text-slate-700">
+                  Correo electrónico *
+                </label>
+                <input
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="correo@ejemplo.com"
+                  className="mt-1.5 w-full rounded-xl border border-slate-300 px-4 py-3 text-sm"
+                />
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="flex cursor-pointer items-start gap-2.5 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs font-semibold text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={emailConsent}
+                    onChange={(e) => setEmailConsent(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 shrink-0 accent-blue-600"
+                  />
+                  <span>
+                    Acepto recibir mi confirmación de reservación, contrato y promociones de{' '}
+                    <strong>{BRAND_INFO.agencyName}</strong> por correo electrónico.
+                  </span>
+                </label>
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-extrabold text-slate-700">
+                  Contacto de emergencia (persona que no asiste al viaje) *
+                </label>
+                <input
+                  type="text"
+                  value={emergencyContact}
+                  onChange={(e) => setEmergencyContact(e.target.value)}
+                  placeholder="Nombre y teléfono de un familiar o contacto que no viaje contigo"
+                  className="mt-1.5 w-full rounded-xl border border-slate-300 px-4 py-3 text-sm"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-4 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-base font-black text-slate-900">
+                  Nombres de las personas que viajan ({totalPaidSeats} lugar
+                  {totalPaidSeats === 1 ? '' : 'es'}) *
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Tal como aparecerán en tu lista de abordaje y contrato.
+                </p>
+              </div>
+              {holderName.trim() && attendeeNames.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => handleAttendeeNameChange(0, holderName.trim())}
+                  className="rounded-xl bg-blue-50 px-3 py-1.5 text-[11px] font-bold text-blue-700 hover:bg-blue-100"
+                >
+                  Usar titular en {attendeeSlots[0]?.label || 'Adulto 1'}
+                </button>
+              )}
+            </div>
+
+            {attendeeSlots.some((s) => s?.isChild) && (
+              <p className="rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-900">
+                La tarifa infantil aplica únicamente a menores de <strong>10 años o menos</strong>; indica la edad de cada niño para registrarla en tu contrato.
+              </p>
+            )}
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              {attendeeNames.map((nameVal, idx) => {
+                const slot = attendeeSlots[idx];
+                const slotLabel = slot?.label || `Adulto ${idx + 1}`;
+                const isChildSlot = Boolean(slot?.isChild);
+                return (
+                  <div key={idx}>
+                    <label className="block text-xs font-bold text-slate-600">
+                      {slotLabel}
+                    </label>
+                    {isChildSlot ? (
+                      <div className="mt-1 flex gap-2">
+                        <input
+                          type="text"
+                          value={nameVal}
+                          onChange={(e) => handleAttendeeNameChange(idx, e.target.value)}
+                          placeholder="Nombre completo"
+                          className="min-w-0 flex-1 rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm"
+                        />
+                        <select
+                          value={attendeeAges[idx] || ''}
+                          onChange={(e) => {
+                            handleAttendeeAgeChange(idx, e.target.value);
+                            setStepError('');
+                          }}
+                          aria-label={`Edad de ${slotLabel}`}
+                          className="w-[116px] shrink-0 rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-2.5 text-xs font-bold text-slate-800 focus:border-blue-500 focus:bg-white focus:outline-none"
+                        >
+                          <option value="">Edad *</option>
+                          {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((age) => (
+                            <option key={age} value={String(age)}>
+                              {age} {age === 1 ? 'año' : 'años'}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    ) : (
+                      <input
+                        type="text"
+                        value={nameVal}
+                        onChange={(e) => handleAttendeeNameChange(idx, e.target.value)}
+                        placeholder="Nombre completo"
+                        className="mt-1 w-full rounded-xl border border-slate-300 px-4 py-2.5 text-sm"
+                      />
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {peopleTotals.infantsCount > 0 && (
+              <div className="space-y-3 border-t border-slate-100 pt-4">
+                <div>
+                  <h4 className="text-sm font-black text-slate-900">
+                    Menor en piernas ({peopleTotals.infantsCount}) *
+                  </h4>
+                  <p className="text-xs font-semibold text-amber-700">
+                    Recuerda que esta modalidad no incluye asiento ni costos de entradas.
                   </p>
-                )
+                </div>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  {lapInfantNames.map((infVal, idx) => (
+                    <div key={`inf-${idx}`}>
+                      <label className="block text-xs font-bold text-slate-600">
+                        {lapInfantNames.length === 1
+                          ? 'Menor en piernas'
+                          : `Menor en piernas ${idx + 1}`}
+                      </label>
+                      <input
+                        type="text"
+                        value={infVal}
+                        onChange={(e) => handleLapInfantNameChange(idx, e.target.value)}
+                        placeholder="Nombre completo"
+                        className="mt-1 w-full rounded-xl border border-slate-300 px-4 py-2.5 text-sm"
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ==================================================================== */}
+      {/* PASO 5: LECTURA DEL CONTRATO AUTO-LLENADO + FIRMA ELECTRÓNICA        */}
+      {/* ==================================================================== */}
+      {step === 5 && selectedTour && contractPreviewData && (
+        <div key="step-5" className="tt-step-enter space-y-5">
+          {/* Resumen clave de 10 segundos */}
+          <div className="space-y-2.5 rounded-3xl border border-amber-200 bg-amber-50/70 p-5">
+            <p className="text-xs font-extrabold uppercase tracking-wider text-amber-900">
+              Lo más importante antes de firmar
+            </p>
+            <ul className="space-y-1.5 text-xs leading-relaxed text-amber-950">
+              {contractPreviewData.highlights.map((hl, idx) => (
+                <li key={idx} className="flex items-start gap-2">
+                  <span className="font-black text-amber-700">•</span>
+                  <span>{hl}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+
+          {/* Contrato completo auto-llenado y legible */}
+          <div className="overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-900 px-5 py-3.5 text-white">
+              <div>
+                <p className="text-xs font-extrabold uppercase tracking-wider text-blue-300">
+                  Contrato oficial auto-llenado
+                </p>
+                <p className="text-sm font-black">
+                  {contractPreviewData.agency.name} · RNT {contractPreviewData.agency.rnt}
+                </p>
+              </div>
+              <span className="rounded-full bg-white/15 px-3 py-1 text-[11px] font-bold">
+                Desliza para leer completo ↓
+              </span>
+            </div>
+
+            <div className="max-h-[420px] space-y-5 overflow-y-auto p-5 text-xs leading-relaxed text-slate-700 sm:p-6">
+              {/* Carátula resumida */}
+              <div className="grid gap-2.5 rounded-2xl border border-slate-200 bg-slate-50 p-4 sm:grid-cols-2">
+                <p><strong>Titular:</strong> {contractPreviewData.holder.name}</p>
+                <p><strong>WhatsApp:</strong> {contractPreviewData.holder.phone}</p>
+                <p><strong>Viaje:</strong> {contractPreviewData.trip.title}</p>
+                <p><strong>Transporte inicial:</strong> {contractPreviewData.trip.transportType}</p>
+                <p>
+                  <strong>Salida:</strong> {contractPreviewData.trip.departureDateFormatted} ·{' '}
+                  {contractPreviewData.trip.departureTime}
+                </p>
+                <p>
+                  <strong>Regreso aprox.:</strong> {contractPreviewData.trip.returnDateFormatted}
+                  {contractPreviewData.trip.returnTime
+                    ? ` · ${contractPreviewData.trip.returnTime}`
+                    : ''}
+                </p>
+                <p className="sm:col-span-2">
+                  <strong>Punto de salida:</strong> {contractPreviewData.trip.departurePlace}
+                </p>
+                {contractPreviewData.lodging.hasLodging && (
+                  <p className="sm:col-span-2">
+                    <strong>Hospedaje:</strong>{' '}
+                    {contractPreviewData.lodging.hotelName || 'Hotel categoría turística'}{' '}
+                    {contractPreviewData.lodging.hotelStarsText} ·{' '}
+                    {contractPreviewData.lodging.roomSummary || 'Habitación privada'}
+                  </p>
+                )}
+                <p>
+                  <strong>Total del viaje:</strong>{' '}
+                  <span className="font-black text-slate-900">
+                    {formatMXN(contractPreviewData.totals.totalAmount)}
+                  </span>
+                </p>
+                <p>
+                  <strong>Pasajeros ({contractPreviewData.totals.totalSeats}):</strong>{' '}
+                  {contractPreviewData.passengers.join(', ')}
+                </p>
+              </div>
+
+              {/* Cláusulas */}
+              <div className="space-y-4">
+                <h4 className="border-b border-slate-200 pb-1 text-sm font-black text-slate-900">
+                  POLÍTICAS Y CONDICIONES
+                </h4>
+                {contractPreviewData.clauses.map((cl) => (
+                  <div key={cl.roman} className="space-y-1.5">
+                    <p className="font-extrabold text-slate-900">
+                      {cl.roman}. {cl.title}
+                    </p>
+                    {cl.paragraphs.map((pText, pIdx) => (
+                      <p key={pIdx}>{pText}</p>
+                    ))}
+                  </div>
+                ))}
+              </div>
+
+              {/* Carta Responsiva */}
+              <div className="space-y-2.5 rounded-2xl border border-slate-200 bg-slate-50 p-4">
+                <h4 className="text-sm font-black text-slate-900">
+                  CARTA RESPONSIVA Y NORMAS DE CONDUCTA DEL VIAJERO
+                </h4>
+                {contractPreviewData.responsivaParagraphs.map((rp, idx) => (
+                  <p key={idx}>
+                    <strong>{idx + 1}.</strong> {rp}
+                  </p>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Aceptación y Firma electrónica */}
+          <div className="space-y-4 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+            <label className="flex cursor-pointer items-start gap-3 rounded-2xl border border-slate-200 bg-slate-50 p-4 text-xs font-bold text-slate-800">
+              <input
+                type="checkbox"
+                checked={contractAccepted}
+                onChange={(e) => {
+                  setContractAccepted(e.target.checked);
+                  setStepError('');
+                }}
+                className="mt-0.5 h-5 w-5 shrink-0 accent-blue-600"
+              />
+              <span>
+                He leído y acepto los términos, políticas y carta responsiva de{' '}
+                <strong>{BRAND_INFO.agencyName}</strong> en mi nombre y en representación de todos los acompañantes registrados.
+              </span>
+            </label>
+
+            <div>
+              <div className="flex items-center justify-between">
+                <label className="block text-sm font-black text-slate-900">
+                  Firma electrónica del titular *
+                </label>
+                <button
+                  type="button"
+                  onClick={clearSignature}
+                  className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-bold text-slate-600 hover:bg-slate-100"
+                >
+                  Limpiar firma
+                </button>
+              </div>
+              <p className="mt-0.5 text-xs text-slate-500">
+                Firma con tu dedo (en celular) o mouse dentro del recuadro. Aparecerá en tu Contrato PDF oficial.
+              </p>
+              <canvas
+                ref={signatureCanvasRef}
+                width={640}
+                height={180}
+                onMouseDown={startDrawing}
+                onMouseMove={drawSignature}
+                onMouseUp={stopDrawing}
+                onMouseLeave={stopDrawing}
+                onTouchStart={startDrawing}
+                onTouchMove={drawSignature}
+                onTouchEnd={stopDrawing}
+                className="mt-2 h-44 w-full touch-none rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================================================================== */}
+      {/* PASO 6: PAGO, DATOS BANORTE Y COMPROBANTE                            */}
+      {/* ==================================================================== */}
+      {step === 6 && selectedTour && (
+        <form
+          id="tt-final-booking-form"
+          key="step-6"
+          onSubmit={handleSubmitReservation}
+          className="tt-step-enter space-y-5"
+        >
+          {/* Desglose final */}
+          <div className="space-y-3 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-base font-black text-slate-900">Resumen final de pago</h3>
+              {pricing.totalPromoSavings > 0 && (
+                <span className="rounded-full bg-emerald-100 px-3 py-1 text-xs font-extrabold text-emerald-800">
+                  🎉 ¡Ahorras {formatMXN(pricing.totalPromoSavings)}!
+                </span>
+              )}
+            </div>
+
+            <div className="space-y-2 text-sm text-slate-700">
+              {selectedTourHasMultiplePackages ? (
+                pricing.activeLines.map((line) => (
+                  <div key={line.package_id} className="space-y-1 border-b border-slate-100 pb-2">
+                    <p className="text-xs font-extrabold uppercase text-slate-500">
+                      {line.package_name}
+                    </p>
+                    {line.adults > 0 && (
+                      <div className="flex items-baseline justify-between gap-2">
+                        <span>
+                          Adultos ({line.adults} ×{' '}
+                          {line.has_adult_discount ? (
+                            <>
+                              <span className="mr-1 text-slate-400 line-through">
+                                {formatMXN(line.regular_adult_unit_price)}
+                              </span>
+                              <strong className="text-emerald-700">
+                                {formatMXN(line.effective_adult_unit_price)}
+                              </strong>
+                            </>
+                          ) : (
+                            formatMXN(line.adult_unit_price)
+                          )}
+                          )
+                        </span>
+                        <span className="shrink-0 font-bold">
+                          {formatMXN(line.adults * line.effective_adult_unit_price)}
+                        </span>
+                      </div>
+                    )}
+                    {line.children > 0 && (
+                      <div className="flex items-baseline justify-between gap-2">
+                        <span>
+                          Niños (10 años o menos) ({line.children} ×{' '}
+                          {line.has_child_discount ? (
+                            <>
+                              <span className="mr-1 text-slate-400 line-through">
+                                {formatMXN(line.regular_child_unit_price)}
+                              </span>
+                              <strong className="text-emerald-700">
+                                {formatMXN(line.effective_child_unit_price)}
+                              </strong>
+                            </>
+                          ) : (
+                            formatMXN(line.child_unit_price)
+                          )}
+                          )
+                        </span>
+                        <span className="shrink-0 font-bold">
+                          {formatMXN(line.children * line.effective_child_unit_price)}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                ))
               ) : (
                 <>
-                  <div className="flex justify-between">
+                  <div className="flex items-baseline justify-between gap-2">
                     <span>
-                      Adultos ({pricing.adults} × {formatMXN(pricing.adultUnitPrice)})
+                      Adultos ({pricing.adults} ×{' '}
+                      {pricing.lines[0]?.has_adult_discount ? (
+                        <>
+                          <span className="mr-1 text-slate-400 line-through">
+                            {formatMXN(pricing.lines[0].regular_adult_unit_price)}
+                          </span>
+                          <strong className="text-emerald-700">
+                            {formatMXN(pricing.lines[0].effective_adult_unit_price)}
+                          </strong>
+                        </>
+                      ) : (
+                        formatMXN(pricing.adultUnitPrice)
+                      )}
+                      )
                     </span>
-                    <span className="font-semibold">{formatMXN(pricing.adultsSubtotal)}</span>
+                    <span className="shrink-0 font-bold">
+                      {formatMXN(
+                        pricing.adults *
+                          (pricing.lines[0]?.effective_adult_unit_price ?? pricing.adultUnitPrice)
+                      )}
+                    </span>
                   </div>
                   {pricing.children > 0 && (
-                    <div className="flex justify-between">
+                    <div className="flex items-baseline justify-between gap-2">
                       <span>
-                        Niños con asiento ({pricing.children} × {formatMXN(pricing.childUnitPrice)})
+                        Niños (10 años o menos) ({pricing.children} ×{' '}
+                        {pricing.lines[0]?.has_child_discount ? (
+                          <>
+                            <span className="mr-1 text-slate-400 line-through">
+                              {formatMXN(pricing.lines[0].regular_child_unit_price)}
+                            </span>
+                            <strong className="text-emerald-700">
+                              {formatMXN(pricing.lines[0].effective_child_unit_price)}
+                            </strong>
+                          </>
+                        ) : (
+                          formatMXN(pricing.childUnitPrice)
+                        )}
+                        )
                       </span>
-                      <span className="font-semibold">{formatMXN(pricing.childrenSubtotal)}</span>
+                      <span className="shrink-0 font-bold">
+                        {formatMXN(
+                          pricing.children *
+                            (pricing.lines[0]?.effective_child_unit_price ?? pricing.childUnitPrice)
+                        )}
+                      </span>
                     </div>
                   )}
                 </>
               )}
 
-              {pricing.infants > 0 && (
-                <div className="flex justify-between text-slate-600">
-                  <span>Niños en piernas ({pricing.infants})</span>
-                  <span>{formatMXN(0)}</span>
-                </div>
-              )}
-
-              {pricing.promoDiscountTotal > 0 && (
-                <div className="flex justify-between font-semibold text-emerald-700">
-                  <span>
-                    Descuento por código {appliedPromoCode} ({pricing.totalSeats} asiento{pricing.totalSeats === 1 ? '' : 's'} × -{formatMXN(pricing.promoDiscountPerSeat)})
-                  </span>
-                  <span>-{formatMXN(pricing.promoDiscountTotal)}</span>
-                </div>
-              )}
-
               {hasActiveLodging && pricing.extraLodgingAmount > 0 && (
-                <div className="flex justify-between font-semibold text-amber-800">
-                  <span>Hospedaje extra · {pricing.extraLodgingLabel}</span>
+                <div className="flex justify-between font-bold text-amber-800">
+                  <span>Hospedaje adicional ({pricing.extraLodgingLabel})</span>
                   <span>+{formatMXN(pricing.extraLodgingAmount)}</span>
                 </div>
               )}
 
-              {hasActiveLodging && singleAdultPolicy === 'solo_shared_only' && (
-                <div className="rounded-lg bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-900">
-                  Hospedaje: Habitación compartida (mismo género, camas separadas)
+              {pricing.totalPromoSavings > 0 && (
+                <div className="flex items-center justify-between rounded-2xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-sm font-extrabold text-emerald-800">
+                  <span>Descuento aplicado ({appliedPromoCode})</span>
+                  <span className="text-base">−{formatMXN(pricing.totalPromoSavings)}</span>
                 </div>
               )}
 
-              {hasActiveLodging && singleAdultPolicy === 'shared_or_private' && (
-                <div className="rounded-lg bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-900">
-                  {singleAdultRoomMode === 'private'
-                    ? `Hospedaje: 1 habitación privada (${getRoomTypeLabel(totalPeopleForRooms)}) · Incluye diferencia de hospedaje (+${formatMXN(pricing.extraLodgingAmount)})`
-                    : 'Hospedaje: Habitación compartida (mismo género, camas separadas · sin cargo extra)'}
-                </div>
-              )}
-
-              {hasActiveLodging && !singleAdultPolicy && roomValidation.valid && roomArrangement.length > 0 && (
-                <div className="rounded-lg bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-900">
-                  Habitaciones:{' '}
-                  {formatRoomArrangementSummary(
-                    roomArrangement,
-                    pricing.extraLodgingAmount,
-                    pricing.extraLodgingLabel
+              <div className="flex items-end justify-between border-t border-slate-200 pt-3">
+                <span className="text-base font-black text-slate-900">
+                  {pricing.totalPromoSavings > 0 ? 'Nuevo total' : 'Total del viaje'} ({pricing.totalSeats}{' '}
+                  asiento{pricing.totalSeats === 1 ? '' : 's'})
+                </span>
+                <div className="text-right">
+                  {pricing.totalPromoSavings > 0 && (
+                    <span className="block text-xs font-bold text-slate-400 line-through">
+                      {formatMXN(pricing.totalBeforePromo)}
+                    </span>
                   )}
+                  <span
+                    className={`text-xl font-black ${
+                      pricing.totalPromoSavings > 0 ? 'text-emerald-700' : 'text-slate-900'
+                    }`}
+                  >
+                    {formatMXN(pricing.totalAmount)}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between rounded-2xl bg-amber-500 px-4 py-3 text-sm font-black text-slate-950">
+                <span>Anticipo mínimo para apartar:</span>
+                <span className="text-base">{formatMXN(pricing.minDepositTotal)}</span>
+              </div>
+            </div>
+          </div>
+
+          {/* Código de viajero en paso de pago (solo si no se ingresó antes o se acaba de aplicar aquí) */}
+          {(!appliedPromoCode || promoAppliedAtPaymentStep) && (
+            <div className="space-y-3 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+              <div>
+                <h3 className="text-sm font-black text-slate-900">
+                  ¿Olvidaste ingresar tu código de viajero? (opcional)
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Aún puedes aplicarlo aquí antes de realizar tu pago; tu total y tu contrato se actualizarán automáticamente.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <input
+                  type="text"
+                  value={promoInput}
+                  onChange={(e) => setPromoInput(e.target.value.toUpperCase().replace(/\s+/g, ''))}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleApplyPromoCode(true);
+                    }
+                  }}
+                  placeholder="Ej. CLIENTE"
+                  className="min-w-[180px] flex-1 rounded-xl border border-slate-300 bg-slate-50 px-4 py-2.5 font-mono text-sm font-bold uppercase focus:border-blue-500 focus:bg-white focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => handleApplyPromoCode(true)}
+                  className="rounded-xl bg-slate-900 px-5 py-2.5 text-xs font-extrabold text-white hover:bg-slate-800"
+                  style={{ cursor: 'pointer' }}
+                >
+                  Aplicar código
+                </button>
+                {appliedPromoCode && (
+                  <button
+                    type="button"
+                    onClick={handleRemovePromoCode}
+                    className="rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                  >
+                    Quitar
+                  </button>
+                )}
+              </div>
+              {promoFeedback && (
+                <p
+                  className={`rounded-xl px-3 py-2 text-xs font-bold ${
+                    promoFeedback.type === 'success'
+                      ? 'bg-emerald-50 text-emerald-800'
+                      : 'bg-rose-50 text-rose-700'
+                  }`}
+                >
+                  {promoFeedback.text}
+                </p>
+              )}
+              {appliedPromoCode && promoAppliedAtPaymentStep && (
+                <div className="rounded-2xl border border-emerald-300 bg-emerald-50 px-4 py-3 text-xs font-extrabold text-emerald-900">
+                  ✓ El nuevo total ({formatMXN(pricing.totalAmount)}) ya ha sido actualizado automáticamente en tu contrato final.
                 </div>
               )}
-
-              <div className="flex justify-between border-t pt-2 text-base font-extrabold text-slate-900">
-                <span>Total a pagar ({pricing.totalSeats} asiento{pricing.totalSeats === 1 ? '' : 's'})</span>
-                <span>{formatMXN(pricing.totalAmount)}</span>
-              </div>
-              <div
-                className="flex justify-between rounded-xl px-3 py-2 text-sm font-bold text-white"
-                style={{ backgroundColor: BRAND_INFO.colors.orange }}
-              >
-                <span>Anticipo mínimo para reservar:</span>
-                <span>{formatMXN(pricing.minDepositTotal)}</span>
-              </div>
             </div>
+          )}
 
-            {activeBankAccount && (
-              <div className="mt-4 space-y-2.5 rounded-xl border border-slate-200 bg-white p-4 text-xs text-slate-700">
-                <p className="text-sm font-extrabold text-slate-900">
-                  Datos para transferencia o depósito ({activeBankAccount.bank})
+          {/* Datos bancarios Banorte con copiado a prueba de fallos */}
+          {activeBankAccount && (
+            <div className="space-y-3 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+              <div>
+                <span className="inline-block rounded-full bg-red-100 px-2.5 py-0.5 text-[10px] font-extrabold text-red-800">
+                  {activeBankAccount.bank}
+                </span>
+                <h3 className="mt-1 text-base font-black text-slate-900">
+                  Datos para transferencia o depósito
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Toca cualquier botón para copiar el dato directo a tu app bancaria.
                 </p>
-
-                <div className="space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 px-3 py-2">
-                    <div>
-                      <span className="text-[11px] font-semibold text-slate-500">Titular</span>
-                      <p className="font-bold text-slate-900">{activeBankAccount.holder}</p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleCopyBankField(activeBankAccount.holder, 'holder')}
-                      className="rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition"
-                      style={{
-                        cursor: 'pointer',
-                        whiteSpace: 'nowrap',
-                        backgroundColor: copiedBankField === 'holder' ? '#059669' : '#ffffff',
-                        borderColor: copiedBankField === 'holder' ? '#059669' : '#cbd5e1',
-                        color: copiedBankField === 'holder' ? '#ffffff' : '#334155',
-                      }}
-                    >
-                      {copiedBankField === 'holder' ? '✓ Nombre copiado' : 'Copiar nombre'}
-                    </button>
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 px-3 py-2">
-                    <div>
-                      <span className="text-[11px] font-semibold text-slate-500">TARJETA</span>
-                      <p className="font-mono text-sm font-bold text-slate-900">
-                        {activeBankAccount.cardNumber}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleCopyBankField(activeBankAccount.cardNumber, 'card')}
-                      className="rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition"
-                      style={{
-                        cursor: 'pointer',
-                        whiteSpace: 'nowrap',
-                        backgroundColor: copiedBankField === 'card' ? '#059669' : '#ffffff',
-                        borderColor: copiedBankField === 'card' ? '#059669' : '#cbd5e1',
-                        color: copiedBankField === 'card' ? '#ffffff' : '#334155',
-                      }}
-                    >
-                      {copiedBankField === 'card' ? '✓ Tarjeta copiada' : 'Copiar tarjeta'}
-                    </button>
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 px-3 py-2">
-                    <div>
-                      <span className="text-[11px] font-semibold text-slate-500">CLABE</span>
-                      <p className="font-mono text-sm font-bold text-slate-900">
-                        {activeBankAccount.clabe}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleCopyBankField(activeBankAccount.clabe, 'clabe')}
-                      className="rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition"
-                      style={{
-                        cursor: 'pointer',
-                        whiteSpace: 'nowrap',
-                        backgroundColor: copiedBankField === 'clabe' ? '#059669' : '#ffffff',
-                        borderColor: copiedBankField === 'clabe' ? '#059669' : '#cbd5e1',
-                        color: copiedBankField === 'clabe' ? '#ffffff' : '#334155',
-                      }}
-                    >
-                      {copiedBankField === 'clabe' ? '✓ CLABE copiada' : 'Copiar CLABE'}
-                    </button>
-                  </div>
-                </div>
-
-                <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs text-slate-700">
-                  <p className="font-bold text-slate-900">Para depósitos en cajero BANORTE:</p>
-                  <p className="mt-0.5 font-mono font-semibold text-slate-800">
-                    Cuenta Banorte No. {activeBankAccount.accountNumber}
-                  </p>
-                </div>
               </div>
-            )}
-          </div>
 
-          {/* Datos del titular y asistentes */}
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div>
-              <label className="block text-sm font-bold text-slate-800">
-                Nombre completo del titular *
-              </label>
-              <input
-                type="text"
-                required
-                value={holderName}
-                onChange={(e) => setHolderName(e.target.value)}
-                placeholder="Nombre y apellidos completos"
-                className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm"
-              />
-            </div>
-
-            <div>
-              <label className="block text-sm font-bold text-slate-800">
-                CURP del titular (18 dígitos) *
-              </label>
-              <input
-                type="text"
-                required
-                maxLength={18}
-                value={curp}
-                onChange={(e) => setCurp(normalizeCurp(e.target.value))}
-                placeholder="18 caracteres"
-                className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm uppercase font-mono"
-              />
-              <p className="mt-1 text-xs text-slate-500">{curp.length}/18 caracteres</p>
-            </div>
-
-            <div>
-              <label className="block text-sm font-bold text-slate-800">
-                Teléfono / WhatsApp *
-              </label>
-              <input
-                type="tel"
-                required
-                value={phone}
-                onChange={(e) => setPhone(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm"
-              />
-            </div>
-
-            <div>
-              <label className="block text-sm font-bold text-slate-800">
-                Correo electrónico *
-              </label>
-              <input
-                type="email"
-                required
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm"
-              />
-            </div>
-
-            <div className="sm:col-span-2">
-              <label className="block text-sm font-bold text-slate-800">
-                Contacto de emergencia (nombre y teléfono) *
-              </label>
-              <input
-                type="text"
-                required
-                value={emergencyContact}
-                onChange={(e) => setEmergencyContact(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm"
-              />
-            </div>
-          </div>
-
-          {/* Nombre completo de cada persona con asiento */}
-          {totalPaidSeats > 0 && (
-            <div className="space-y-3">
-              <h3 className="text-sm font-bold text-slate-800">
-                Nombre completo de cada persona ({totalPaidSeats} lugar(es)) *
-              </h3>
-              <div className="grid gap-3 sm:grid-cols-2">
-                {attendeeNames.map((nameVal, idx) => (
-                  <div key={idx}>
-                    <label className="block text-xs font-semibold text-slate-600">
-                      Persona {idx + 1}
-                      {attendeeSlots[idx]?.label ? ` · ${attendeeSlots[idx].label}` : ''}
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      value={nameVal}
-                      onChange={(e) => handleAttendeeNameChange(idx, e.target.value)}
-                      placeholder={`Nombre completo persona ${idx + 1}`}
-                      className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm"
-                    />
+              <div className="space-y-2.5">
+                {[
+                  { key: 'holder', label: 'Titular', val: activeBankAccount.holder, btn: 'Copiar nombre', done: '✓ Copiado', mono: false },
+                  { key: 'card', label: 'Tarjeta', val: activeBankAccount.cardNumber, btn: 'Copiar tarjeta', done: '✓ Copiada', mono: true },
+                  { key: 'clabe', label: 'CLABE Interbancaria', val: activeBankAccount.clabe, btn: 'Copiar CLABE', done: '✓ Copiada', mono: true },
+                ].map((item) => (
+                  <div
+                    key={item.key}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3"
+                  >
+                    <div className="min-w-0">
+                      <span className="text-[10px] font-extrabold uppercase text-slate-400">
+                        {item.label}
+                      </span>
+                      <p className={`${item.mono ? 'font-mono text-base' : 'text-sm'} font-black text-slate-900`}>
+                        {item.val}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyValue(item.val, item.key)}
+                      className="rounded-xl border px-3.5 py-2 text-xs font-extrabold transition"
+                      style={{
+                        cursor: 'pointer',
+                        whiteSpace: 'nowrap',
+                        backgroundColor: copiedField === item.key ? '#059669' : '#ffffff',
+                        borderColor: copiedField === item.key ? '#059669' : '#cbd5e1',
+                        color: copiedField === item.key ? '#ffffff' : '#0f172a',
+                      }}
+                    >
+                      {copiedField === item.key ? item.done : item.btn}
+                    </button>
                   </div>
                 ))}
               </div>
+
+              <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700">
+                <span className="font-extrabold text-slate-900">Depósito en cajero BANORTE:</span>{' '}
+                <span className="font-mono font-bold">
+                  Cuenta No. {activeBankAccount.accountNumber}
+                </span>
+              </div>
             </div>
           )}
 
-          {/* Comprobante y monto reportado */}
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div>
-              <label className="block text-sm font-bold text-slate-800">
-                Comprobante de pago / anticipo *
-              </label>
-              <input
-                type="file"
-                required
-                accept="image/*,application/pdf"
-                onChange={(e) => setReceiptFile(e.target.files?.[0] || null)}
-                className="mt-1 w-full rounded-xl border border-slate-300 p-2 text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-sm font-bold text-slate-800">
-                Monto del comprobante enviado ($)
-              </label>
-              <input
-                type="number"
-                step="0.01"
-                min={0}
-                value={reportedDeposit}
-                onChange={(e) => setReportedDeposit(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm"
-              />
+          {/* Carga de comprobante y monto */}
+          <div className="space-y-4 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+            <h3 className="text-base font-black text-slate-900">
+              Adjunta tu comprobante de pago *
+            </h3>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div>
+                <label className="block text-xs font-extrabold text-slate-700">
+                  Foto, captura o PDF del comprobante *
+                </label>
+                <input
+                  type="file"
+                  required
+                  accept="image/*,application/pdf"
+                  onChange={(e) => {
+                    setReceiptFile(e.target.files?.[0] || null);
+                    setStepError('');
+                  }}
+                  className="mt-1.5 w-full rounded-xl border border-dashed border-slate-300 bg-slate-50 p-3 text-xs"
+                />
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center justify-between gap-1">
+                  <label className="block text-xs font-extrabold text-slate-700">
+                    Monto del comprobante ($)
+                  </label>
+                  <div className="flex gap-1">
+                    {pricing.minDepositTotal > 0 && pricing.minDepositTotal < pricing.totalAmount && (
+                      <button
+                        type="button"
+                        onClick={() => setReportedDeposit(String(pricing.minDepositTotal))}
+                        className="rounded-md bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900"
+                      >
+                        Anticipo
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setReportedDeposit(String(pricing.totalAmount))}
+                      className="rounded-md bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-900"
+                    >
+                      Total 100%
+                    </button>
+                  </div>
+                </div>
+                <input
+                  type="number"
+                  step="0.01"
+                  min={0}
+                  value={reportedDeposit}
+                  onChange={(e) => setReportedDeposit(e.target.value)}
+                  className="mt-1.5 w-full rounded-xl border border-slate-300 px-4 py-3 text-base font-black text-slate-900"
+                />
+              </div>
             </div>
           </div>
-
-          {/* Firma electrónica */}
-          <div>
-            <div className="flex items-center justify-between">
-              <label className="block text-sm font-bold text-slate-800">
-                Firma electrónica del titular *
-              </label>
-              <button
-                type="button"
-                onClick={clearSignature}
-                className="text-xs font-semibold text-slate-600 underline"
-              >
-                Limpiar firma
-              </button>
-            </div>
-            <canvas
-              ref={signatureCanvasRef}
-              width={600}
-              height={160}
-              onMouseDown={startDrawing}
-              onMouseMove={drawSignature}
-              onMouseUp={stopDrawing}
-              onMouseLeave={stopDrawing}
-              onTouchStart={startDrawing}
-              onTouchMove={drawSignature}
-              onTouchEnd={stopDrawing}
-              className="mt-2 h-40 w-full touch-none rounded-xl border-2 border-dashed border-slate-300 bg-slate-50"
-            />
-          </div>
-
-          {formError && (
-            <div className="rounded-xl border border-red-200 bg-red-50 p-3.5 text-sm font-semibold text-red-700">
-              {formError}
-            </div>
-          )}
-
-          <button
-            type="submit"
-            disabled={submitting}
-            className="w-full rounded-xl py-3.5 text-base font-extrabold text-white shadow-sm disabled:opacity-60"
-            style={{ backgroundColor: BRAND_INFO.colors.royalBlue }}
-          >
-            {submitting ? 'Registrando reservación...' : 'Firmar y confirmar reservación'}
-          </button>
         </form>
       )}
+
+      {/* Mensaje de error de validación del paso actual */}
+      {stepError && (
+        <div className="tt-step-enter rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm font-bold text-rose-700">
+          {stepError}
+        </div>
+      )}
+
+      {/* Barra inferior fija de navegación (Total visible solo en Paso 3; nombre del siguiente paso en cada botón) */}
+      {step >= 2 && selectedTour && (() => {
+        const nextBtnLabels = {
+          2: 'Continuar con lugares →',
+          3: 'Continuar con datos de viajeros →',
+          4: 'Continuar a contrato y firma →',
+          5: 'Aceptar firma y pasar a pago →',
+        };
+        const showLiveTotal = step === 3;
+        return (
+          <div className="sticky bottom-3 z-20 rounded-3xl border border-slate-200 bg-white/95 p-4 shadow-xl backdrop-blur-md">
+            <div
+              className={`flex flex-wrap items-center gap-3 ${
+                showLiveTotal ? 'justify-between' : 'justify-end'
+              }`}
+            >
+              {showLiveTotal && (
+                <div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                      {totalPaidSeats > 0
+                        ? `${pricing.totalPromoSavings > 0 ? 'Nuevo total' : 'Total'} · ${totalPaidSeats} lugar${totalPaidSeats === 1 ? '' : 'es'}`
+                        : 'Total'}
+                    </p>
+                    {pricing.totalPromoSavings > 0 && (
+                      <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-extrabold text-emerald-800">
+                        −{formatMXN(pricing.totalPromoSavings)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-baseline gap-2">
+                    {pricing.totalPromoSavings > 0 && (
+                      <span className="text-sm font-bold text-slate-400 line-through">
+                        {formatMXN(pricing.totalBeforePromo)}
+                      </span>
+                    )}
+                    <span
+                      className={`text-xl font-black ${
+                        pricing.totalPromoSavings > 0 ? 'text-emerald-700' : 'text-slate-900'
+                      }`}
+                    >
+                      {formatMXN(pricing.totalAmount)}
+                    </span>
+                    {pricing.minDepositTotal > 0 && (
+                      <span className="text-xs font-bold text-amber-700">
+                        (Aparta con {formatMXN(pricing.minDepositTotal)})
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {step < 6 ? (
+                <button
+                  type="button"
+                  onClick={handleNextStep}
+                  className={`rounded-2xl bg-blue-600 px-7 py-3.5 text-sm font-extrabold text-white shadow-sm transition hover:bg-blue-700 ${
+                    showLiveTotal ? 'w-full sm:w-auto' : 'w-full'
+                  }`}
+                  style={{ cursor: 'pointer' }}
+                >
+                  {nextBtnLabels[step] || 'Continuar →'}
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  form="tt-final-booking-form"
+                  disabled={submitting}
+                  className="w-full rounded-2xl bg-emerald-600 px-7 py-3.5 text-sm font-extrabold text-white shadow-sm transition hover:bg-emerald-700 disabled:opacity-60"
+                  style={{ cursor: 'pointer' }}
+                >
+                  {submitting
+                    ? 'Registrando y generando boleto...'
+                    : 'Confirmar reservación y generar boleto ✓'}
+                </button>
+              )}
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

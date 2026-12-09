@@ -1,6 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { supabase, BRAND_INFO, BANK_ACCOUNTS } from '../lib/supabase';
-import { generateBoardingPassDataUrl } from '../lib/ticketGenerator';
+import {
+  generateBoardingPassDataUrl,
+  generateStoryShareDataUrl,
+  buildReservationDirectLink,
+  copyTextReliable,
+} from '../lib/ticketGenerator';
+import {
+  downloadContractPdf,
+  TRANSPORT_TYPE_OPTIONS,
+  formatHotelStars,
+} from '../lib/contractGenerator';
 import {
   formatMXN,
   DEFAULT_INCLUSIONS,
@@ -13,6 +23,7 @@ import {
   formatPackageSelectionsSummary,
   formatRoomArrangementSummary,
   PROMO_BENEFIT_OPTIONS,
+  getLocalTodayISO,
   normalizePromoCode,
   formatPromoBenefitLabel,
   getPromoCodeStatus,
@@ -356,6 +367,26 @@ function buildWhatsAppUrl({ phone, message, mode }) {
   return `https://web.whatsapp.com/send?phone=${fullPhone}&text=${encodedText}`;
 }
 
+const AGENCY_DRAFT_KEY = 'tt_agency_draft_v1';
+const AGENCY_DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
+
+function readAgencyDraft() {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(AGENCY_DRAFT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (parsed.savedAt && Date.now() - Number(parsed.savedAt) > AGENCY_DRAFT_TTL_MS) {
+      localStorage.removeItem(AGENCY_DRAFT_KEY);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 export default function AgencyPanel({
   tours = [],
   tourDates = [],
@@ -371,13 +402,21 @@ export default function AgencyPanel({
   onChangeActiveTicketTemplate,
   mediaFocalPoints = {},
   onSaveMediaFocalPoints,
+  navHistory,
   onRefreshAll,
 }) {
   const tourFormRef = useRef(null);
-  const [activeTab, setActiveTab] = useState('pending'); // 'pending' | 'all' | 'excel' | 'tours' | 'media' | 'promos'
+  const [savedAgencyDraft] = useState(() => readAgencyDraft());
+  const [activeTab, setActiveTab] = useState(() => {
+    const validTabs = ['pending', 'all', 'excel', 'tours', 'media', 'promos'];
+    return savedAgencyDraft && validTabs.includes(savedAgencyDraft.activeTab)
+      ? savedAgencyDraft.activeTab
+      : 'pending';
+  }); // 'pending' | 'all' | 'excel' | 'tours' | 'media' | 'promos'
   const [feedback, setFeedback] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [busy, setBusy] = useState(false);
+  const [downloadingContractId, setDownloadingContractId] = useState(null);
 
   // Preferencia de envío por WhatsApp: 'web' (una sola pestaña fija) | 'desktop' (App de Windows)
   const [waMode, setWaMode] = useState(() => {
@@ -396,14 +435,19 @@ export default function AgencyPanel({
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [tourFilter, setTourFilter] = useState('ALL');
-  const [selectedReservationId, setSelectedReservationId] = useState(null);
+  const [hideArchivedInRes, setHideArchivedInRes] = useState(false);
+  const [selectedReservationId, setSelectedReservationId] = useState(
+    () => savedAgencyDraft?.selectedReservationId || null
+  );
 
   // Detección de pantalla móvil para abrir detalle como vista completa sin bajar al final
   const [isMobile, setIsMobile] = useState(() => {
     if (typeof window === 'undefined') return false;
     return window.innerWidth < 1024;
   });
-  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
+  const [mobileDetailOpen, setMobileDetailOpen] = useState(() =>
+    Boolean(savedAgencyDraft?.mobileDetailOpen && savedAgencyDraft?.selectedReservationId)
+  );
 
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
@@ -443,11 +487,15 @@ export default function AgencyPanel({
     id: null,
     title: '',
     description: '',
+    transport_type: 'Autobús',
     card_media_id: '',
     image_url: '',
     is_active: true,
     inclusions: DEFAULT_INCLUSIONS.slice(0, 5),
     lodging_cost_per_person: '',
+    hotel_name: '',
+    hotel_stars: '',
+    hotel_address: '',
     packages: [
       {
         id: `pkg_${Date.now()}`,
@@ -464,16 +512,55 @@ export default function AgencyPanel({
         departure_date: '',
         departure_time: '',
         departure_place: '',
+        return_date: '',
+        return_time: '',
         total_seats: '47',
         is_active: true,
       },
     ],
   });
 
-  const [tourForm, setTourForm] = useState(() => createEmptyTourForm());
-  const [deletedDateIds, setDeletedDateIds] = useState([]);
+  const [tourForm, setTourForm] = useState(() => {
+    if (savedAgencyDraft?.tourForm && typeof savedAgencyDraft.tourForm === 'object') {
+      return { ...createEmptyTourForm(), ...savedAgencyDraft.tourForm };
+    }
+    return createEmptyTourForm();
+  });
+  const [deletedDateIds, setDeletedDateIds] = useState(() =>
+    Array.isArray(savedAgencyDraft?.deletedDateIds) ? savedAgencyDraft.deletedDateIds : []
+  );
   const [newInclusionInput, setNewInclusionInput] = useState('');
   const [viewingTourId, setViewingTourId] = useState(null);
+  const [tourListFilter, setTourListFilter] = useState(() =>
+    ['active', 'archived', 'all'].includes(savedAgencyDraft?.tourListFilter)
+      ? savedAgencyDraft.tourListFilter
+      : 'active'
+  ); // 'active' | 'archived' | 'all'
+
+  // Persistir pestaña, reserva abierta y borrador de tour al cambiar de app en celular
+  useEffect(() => {
+    try {
+      const hasTourDraft = Boolean(
+        tourForm.id ||
+          String(tourForm.title || '').trim() ||
+          String(tourForm.description || '').trim()
+      );
+      localStorage.setItem(
+        AGENCY_DRAFT_KEY,
+        JSON.stringify({
+          activeTab,
+          tourListFilter,
+          selectedReservationId,
+          mobileDetailOpen,
+          tourForm: hasTourDraft ? tourForm : null,
+          deletedDateIds: hasTourDraft ? deletedDateIds : [],
+          savedAt: Date.now(),
+        })
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }, [activeTab, tourListFilter, selectedReservationId, mobileDetailOpen, tourForm, deletedDateIds]);
 
   // Galería / Imágenes y Boleto (secciones separadas + vista previa en vivo)
   const [ticketUploadForm, setTicketUploadForm] = useState({
@@ -494,6 +581,7 @@ export default function AgencyPanel({
   // Vista previa en vivo del pase de abordar
   const [previewTemplateTarget, setPreviewTemplateTarget] = useState('active'); // 'active' | 'none' | 'draft' | mediaId
   const [previewSampleTourId, setPreviewSampleTourId] = useState('');
+  const [previewTicketMode, setPreviewTicketMode] = useState('apartado'); // 'apartado' | 'liquidado' | 'story'
   const [liveTicketPreviewUrl, setLiveTicketPreviewUrl] = useState('');
   const [generatingTicketPreview, setGeneratingTicketPreview] = useState(false);
 
@@ -514,8 +602,84 @@ export default function AgencyPanel({
   // Filtros, copiado rápido y detalle de Tabla para Excel
   const [excelTourFilter, setExcelTourFilter] = useState('ALL');
   const [excelDateFilter, setExcelDateFilter] = useState('ALL');
+  const [hideArchivedInExcel, setHideArchivedInExcel] = useState(false);
   const [copiedKey, setCopiedKey] = useState('');
   const [excelDetailId, setExcelDetailId] = useState(null);
+
+  // Wrappers de navegación con History API real (cada apertura crea una entrada genuina)
+  const openPreviewModal = (nextModal) => {
+    if (!previewModal.url) {
+      navHistory?.push('agency:preview', () => openPreviewModal({ url: '', title: '' }));
+    }
+    setPreviewModal(nextModal);
+    setPreviewZoom(1);
+  };
+
+  const closePreviewModal = () => {
+    if (navHistory) {
+      navHistory.pop('agency:preview', () => setPreviewModal({ url: '', title: '' }));
+    } else {
+      setPreviewModal({ url: '', title: '' });
+    }
+  };
+
+  const openViewingTour = (tourId) => {
+    if (!viewingTourId) {
+      navHistory?.push('agency:viewingTour', () => setViewingTourId(null));
+    }
+    setViewingTourId(tourId);
+  };
+
+  const closeViewingTour = () => {
+    if (navHistory) {
+      navHistory.pop('agency:viewingTour', () => setViewingTourId(null));
+    } else {
+      setViewingTourId(null);
+    }
+  };
+
+  const openExcelDetail = (resId) => {
+    if (!excelDetailId) {
+      navHistory?.push('agency:excelDetail', () => setExcelDetailId(null));
+    }
+    setExcelDetailId(resId);
+  };
+
+  const closeExcelDetail = () => {
+    if (navHistory) {
+      navHistory.pop('agency:excelDetail', () => setExcelDetailId(null));
+    } else {
+      setExcelDetailId(null);
+    }
+  };
+
+  const closeMobileDetail = () => {
+    if (navHistory) {
+      navHistory.popTo('agency:mobileDetail', () => setMobileDetailOpen(false));
+    } else {
+      setMobileDetailOpen(false);
+    }
+  };
+
+  const switchAgencyTab = (nextTab) => {
+    if (nextTab === activeTab) return;
+    const prevTab = activeTab;
+    navHistory?.push('agency:tab', () => {
+      setActiveTab(prevTab);
+      setSelectedReservationId(null);
+      if (mobileDetailOpen) {
+        closeMobileDetail();
+      } else {
+        setMobileDetailOpen(false);
+      }
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+    setActiveTab(nextTab);
+    if (nextTab === 'pending' || nextTab === 'all') {
+      setSelectedReservationId(null);
+      setMobileDetailOpen(false);
+    }
+  };
 
   const clearMessages = () => {
     setFeedback('');
@@ -559,6 +723,22 @@ export default function AgencyPanel({
     });
     return map;
   }, [tours]);
+
+  const activeToursList = useMemo(
+    () => tours.filter((t) => t.is_active !== false),
+    [tours]
+  );
+
+  const archivedToursList = useMemo(
+    () => tours.filter((t) => t.is_active === false),
+    [tours]
+  );
+
+  const filteredToursForList = useMemo(() => {
+    if (tourListFilter === 'active') return activeToursList;
+    if (tourListFilter === 'archived') return archivedToursList;
+    return tours;
+  }, [tourListFilter, activeToursList, archivedToursList, tours]);
 
   const paymentsByReservation = useMemo(() => {
     const map = {};
@@ -613,9 +793,14 @@ export default function AgencyPanel({
             Number(res.adult_unit_price) <= Number(tour.client_price))
       );
 
+      const isDeletedTour = !tour;
+      const isInactiveOrDeletedTour = isDeletedTour || tour?.is_active === false;
+
       return {
         ...res,
         tour,
+        isDeletedTour,
+        isInactiveOrDeletedTour,
         tourTitle: res.tour_title || tour?.title || 'Tour sin título',
         departureDate: res.selected_departure_date || res.departure_date || '',
         resPayments,
@@ -636,6 +821,16 @@ export default function AgencyPanel({
     });
   }, [reservations, toursById, paymentsByReservation]);
 
+  const deletedTourTitles = useMemo(() => {
+    const set = new Set();
+    enrichedReservations.forEach((r) => {
+      if (r.isDeletedTour && r.tourTitle) {
+        set.add(r.tourTitle);
+      }
+    });
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'es'));
+  }, [enrichedReservations]);
+
   const pendingReservations = useMemo(
     () => enrichedReservations.filter((r) => r.needsReview),
     [enrichedReservations]
@@ -644,7 +839,15 @@ export default function AgencyPanel({
   const filteredAllReservations = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return enrichedReservations.filter((r) => {
-      if (tourFilter !== 'ALL' && String(r.tour_id) !== String(tourFilter)) return false;
+      if (hideArchivedInRes && r.isInactiveOrDeletedTour) return false;
+      if (tourFilter !== 'ALL') {
+        if (String(tourFilter).startsWith('DELETED::')) {
+          const targetTitle = String(tourFilter).slice('DELETED::'.length);
+          if (!r.isDeletedTour || r.tourTitle !== targetTitle) return false;
+        } else if (String(r.tour_id) !== String(tourFilter)) {
+          return false;
+        }
+      }
       if (statusFilter === 'PENDING_REVIEW' && !r.needsReview) return false;
       if (statusFilter !== 'ALL' && statusFilter !== 'PENDING_REVIEW') {
         if (normalizeStatus(r.computedStatus) !== normalizeStatus(statusFilter)) return false;
@@ -669,7 +872,7 @@ export default function AgencyPanel({
 
       return haystack.includes(q);
     });
-  }, [enrichedReservations, searchQuery, statusFilter, tourFilter]);
+  }, [enrichedReservations, searchQuery, statusFilter, tourFilter, hideArchivedInRes]);
 
   const visibleList =
     activeTab === 'pending' ? pendingReservations : filteredAllReservations;
@@ -693,6 +896,9 @@ export default function AgencyPanel({
   const handleOpenReservationCard = (resId) => {
     setSelectedReservationId(resId);
     if (isMobile) {
+      if (!mobileDetailOpen) {
+        navHistory?.push('agency:mobileDetail', () => setMobileDetailOpen(false));
+      }
       setMobileDetailOpen(true);
     }
   };
@@ -720,6 +926,7 @@ export default function AgencyPanel({
   // Construcción de mensajes completos (resumen y confirmación de abono)
   const buildReservationSummaryPayload = (res) => {
     const isPaidInFull = res.finalTotal > 0 && res.remaining === 0;
+    const directUrl = buildReservationDirectLink(res.folio);
     const lines = [
       `Hola ${res.holder_name || ''}, te saludamos de ${BRAND_INFO.agencyName}.`,
       'Te compartimos el resumen actualizado de tu reservación:',
@@ -735,7 +942,13 @@ export default function AgencyPanel({
     if (res.credit > 0) {
       lines.push(`• Saldo a favor: ${formatMXN(res.credit)}`);
     }
-    lines.push('Cualquier duda o abono adicional estamos a tus órdenes.');
+    if (res.folio) {
+      lines.push('');
+      lines.push('Consulta, descarga tu pase/contrato o registra abonos a tu reservación en este enlace:');
+      lines.push(directUrl);
+    }
+    lines.push('');
+    lines.push('Cualquier duda estamos a tus órdenes.');
 
     return {
       subject: `Resumen de reservación ${res.folio || ''} - ${BRAND_INFO.agencyName}`,
@@ -751,6 +964,7 @@ export default function AgencyPanel({
     const credit = Math.max(0, totalPaid - totalAmount);
     const isPaidInFull = totalAmount > 0 && remaining === 0;
     const paymentKind = pay?.payment_type === 'anticipo' ? 'anticipo' : 'abono';
+    const directUrl = buildReservationDirectLink(res.folio);
 
     const lines = [
       `Hola ${res.holder_name || ''}, te saludamos de ${BRAND_INFO.agencyName}.`,
@@ -770,6 +984,17 @@ export default function AgencyPanel({
       lines.push(`• Saldo a favor: ${formatMXN(credit)}`);
     }
 
+    if (res.folio) {
+      lines.push('');
+      lines.push(
+        isPaidInFull
+          ? 'Descarga tu Pase de Abordar liquidado y tu contrato actualizado desde este enlace:'
+          : 'Consulta tu saldo, descarga tu contrato o registra nuevos abonos desde este enlace:'
+      );
+      lines.push(directUrl);
+    }
+
+    lines.push('');
     lines.push(
       isPaidInFull
         ? '¡Muchas gracias por tu preferencia! Nos vemos pronto en el viaje.'
@@ -1135,6 +1360,8 @@ export default function AgencyPanel({
           departure_date: '',
           departure_time: prev.dates[0]?.departure_time || '',
           departure_place: prev.dates[0]?.departure_place || '',
+          return_date: '',
+          return_time: prev.dates[0]?.return_time || '',
           total_seats: prev.dates[0]?.total_seats || '47',
           is_active: true,
         },
@@ -1186,6 +1413,8 @@ export default function AgencyPanel({
         departure_date: d.departure_date || '',
         departure_time: d.departure_time || '',
         departure_place: d.departure_place || '',
+        return_date: d.return_date || '',
+        return_time: d.return_time || '',
         total_seats: String(d.total_seats ?? 47),
         is_active: d.is_active !== false,
       }));
@@ -1195,6 +1424,7 @@ export default function AgencyPanel({
       id: tour.id,
       title: tour.title || '',
       description: tour.description || '',
+      transport_type: tour.transport_type || 'Autobús',
       card_media_id: tour.card_media_id || '',
       image_url: tour.image_url || '',
       is_active: tour.is_active !== false,
@@ -1203,6 +1433,12 @@ export default function AgencyPanel({
         tour.lodging_cost_per_person !== undefined && tour.lodging_cost_per_person !== null
           ? String(tour.lodging_cost_per_person)
           : '',
+      hotel_name: tour.hotel_name || '',
+      hotel_stars:
+        tour.hotel_stars !== undefined && tour.hotel_stars !== null && Number(tour.hotel_stars) > 0
+          ? String(tour.hotel_stars)
+          : '',
+      hotel_address: tour.hotel_address || '',
       packages:
         pkgs.length > 0
           ? pkgs
@@ -1225,13 +1461,19 @@ export default function AgencyPanel({
                 departure_date: '',
                 departure_time: '',
                 departure_place: '',
+                return_date: '',
+                return_time: '',
                 total_seats: '47',
                 is_active: true,
               },
             ],
     });
 
-    setViewingTourId(null);
+    if (viewingTourId) {
+      closeViewingTour();
+    } else {
+      setViewingTourId(null);
+    }
     window.setTimeout(() => {
       tourFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }, 50);
@@ -1282,6 +1524,26 @@ export default function AgencyPanel({
     }
 
     const validDates = tourForm.dates.filter((d) => String(d.departure_date || '').trim());
+    for (let i = 0; i < validDates.length; i += 1) {
+      const dt = validDates[i];
+      if (!String(dt.return_date || '').trim() || !String(dt.return_time || '').trim()) {
+        setErrorMsg(
+          `Completa la fecha y hora aproximada de regreso en la Fecha ${i + 1} (${dt.departure_date}).`
+        );
+        return;
+      }
+      if (dt.return_date < dt.departure_date) {
+        setErrorMsg(
+          `En la Fecha ${i + 1}, la fecha de regreso (${dt.return_date}) no puede ser anterior a la salida (${dt.departure_date}).`
+        );
+        return;
+      }
+    }
+
+    const hotelStarsNum =
+      hasLodging && tourForm.hotel_stars !== '' && Number(tourForm.hotel_stars) > 0
+        ? Math.min(5, Math.max(1, Math.floor(Number(tourForm.hotel_stars))))
+        : null;
 
     setBusy(true);
     try {
@@ -1297,6 +1559,7 @@ export default function AgencyPanel({
       const payload = {
         title: cleanTitle,
         description: tourForm.description.trim(),
+        transport_type: String(tourForm.transport_type || 'Autobús').trim() || 'Autobús',
         normal_price: minNormalPkg.normal_price,
         client_price: minNormalPkg.client_price,
         min_deposit_per_seat: minNormalPkg.min_deposit_per_seat,
@@ -1306,6 +1569,9 @@ export default function AgencyPanel({
         inclusions: tourForm.inclusions,
         has_lodging: hasLodging,
         lodging_cost_per_person: lodgingCost,
+        hotel_name: hasLodging ? String(tourForm.hotel_name || '').trim() : '',
+        hotel_stars: hotelStarsNum,
+        hotel_address: hasLodging ? String(tourForm.hotel_address || '').trim() : '',
         packages: cleanedPackages,
       };
 
@@ -1347,6 +1613,8 @@ export default function AgencyPanel({
               departure_date: dt.departure_date,
               departure_time: String(dt.departure_time || '').trim(),
               departure_place: String(dt.departure_place || '').trim(),
+              return_date: dt.return_date || null,
+              return_time: String(dt.return_time || '').trim(),
               total_seats: Math.max(0, Math.floor(Number(dt.total_seats) || 0)),
               is_active: dt.is_active !== false,
             })
@@ -1361,6 +1629,8 @@ export default function AgencyPanel({
               departure_date: dt.departure_date,
               departure_time: String(dt.departure_time || '').trim(),
               departure_place: String(dt.departure_place || '').trim(),
+              return_date: dt.return_date || null,
+              return_time: String(dt.return_time || '').trim(),
               total_seats: Math.max(0, Math.floor(Number(dt.total_seats) || 0)),
               is_active: dt.is_active !== false,
             }))
@@ -1387,25 +1657,76 @@ export default function AgencyPanel({
     }
   };
 
+  const handleToggleTourActive = async (tour) => {
+    clearMessages();
+    const nextActive = tour.is_active === false;
+    setBusy(true);
+    try {
+      const { error } = await supabase
+        .from('tours')
+        .update({ is_active: nextActive })
+        .eq('id', tour.id);
+      if (error) throw error;
+
+      if (String(tourForm.id) === String(tour.id)) {
+        setTourForm((prev) => ({ ...prev, is_active: nextActive }));
+      }
+
+      setFeedback(
+        nextActive
+          ? `Tour "${tour.title}" reactivado en el catálogo y en la lista de activos.`
+          : `Tour "${tour.title}" archivado (oculto para clientes y movido a "Archivados" sin perder sus reservaciones).`
+      );
+      await onRefreshAll?.();
+    } catch (err) {
+      setErrorMsg(err?.message || 'No se pudo cambiar el estado del tour.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleDeleteTour = async (tour) => {
     clearMessages();
-    const relatedReservations = reservations.filter(
-      (r) => String(r.tour_id) === String(tour.id)
-    );
-    if (relatedReservations.length > 0) {
-      setErrorMsg(
-        `No se puede eliminar "${tour.title}" porque tiene ${relatedReservations.length} reservación(es) registrada(s). Para ocultarlo a los clientes sin perder el historial, haz clic en Editar y desmarca "Tour activo en catálogo público".`
-      );
-      return;
-    }
+    const dateIdsOfTour = tourDates
+      .filter((d) => String(d.tour_id) === String(tour.id))
+      .map((d) => d.id);
+    const dateIdSet = new Set(dateIdsOfTour.map((id) => String(id)));
 
-    const ok = window.confirm(
-      `¿Eliminar el tour "${tour.title}" y todas sus fechas configuradas? Esta acción no se puede deshacer.`
+    const relatedReservations = reservations.filter(
+      (r) =>
+        String(r.tour_id) === String(tour.id) ||
+        (r.tour_date_id && dateIdSet.has(String(r.tour_date_id)))
     );
+
+    const confirmMessage =
+      relatedReservations.length > 0
+        ? `¿Eliminar el tour "${tour.title}" y todas sus fechas?\n\nSus ${relatedReservations.length} reservación(es) y comprobantes SE CONSERVARÁN intactos en "Todas las reservaciones" y "Tabla para Excel" (solo se quitará el tour del catálogo). Esta acción no se puede deshacer.`
+        : `¿Eliminar el tour "${tour.title}" y todas sus fechas configuradas? Esta acción no se puede deshacer.`;
+
+    const ok = window.confirm(confirmMessage);
     if (!ok) return;
 
     setBusy(true);
     try {
+      // 1. Desvincular reservaciones antes de borrar fechas y tour para conservar el historial intacto
+      if (relatedReservations.length > 0) {
+        for (const r of relatedReservations) {
+          const patch = {
+            tour_id: null,
+            tour_date_id: null,
+          };
+          if (!String(r.tour_title || '').trim()) {
+            patch.tour_title = tour.title || 'Tour eliminado';
+          }
+          const { error: unlinkResErr } = await supabase
+            .from('reservations')
+            .update(patch)
+            .eq('id', r.id);
+          if (unlinkResErr) throw unlinkResErr;
+        }
+      }
+
+      // 2. Eliminar fechas del tour y luego el tour
       const { error: delDatesErr } = await supabase
         .from('tour_dates')
         .delete()
@@ -1425,11 +1746,29 @@ export default function AgencyPanel({
       if (String(viewingTourId) === String(tour.id)) {
         setViewingTourId(null);
       }
+      if (String(tourFilter) === String(tour.id)) {
+        setTourFilter('ALL');
+      }
+      if (String(excelTourFilter) === String(tour.id)) {
+        setExcelTourFilter('ALL');
+        setExcelDateFilter('ALL');
+      }
 
-      setFeedback(`Tour "${tour.title}" eliminado correctamente.`);
+      setFeedback(
+        relatedReservations.length > 0
+          ? `Tour "${tour.title}" eliminado. Sus ${relatedReservations.length} reservación(es) se conservaron intactas en el historial.`
+          : `Tour "${tour.title}" eliminado correctamente.`
+      );
       await onRefreshAll?.();
     } catch (err) {
-      setErrorMsg(err?.message || 'No se pudo eliminar el tour.');
+      const code = String(err?.code || '');
+      if (code === '23502' || code === '23503') {
+        setErrorMsg(
+          'No se pudo desvincular las reservaciones en Supabase. Ejecuta primero el SQL para permitir tour_id/tour_date_id nulos (ON DELETE SET NULL) en la tabla reservations.'
+        );
+      } else {
+        setErrorMsg(err?.message || 'No se pudo eliminar el tour.');
+      }
     } finally {
       setBusy(false);
     }
@@ -1554,18 +1893,40 @@ export default function AgencyPanel({
             )
           : null;
 
-        const dataUrl = await generateBoardingPassDataUrl({
-          templateUrl: previewTemplateInfo.url,
-          folio: 'TT-2026-849201',
-          holderName: 'María Fernanda López Hernández',
-          tourTitle: sampleTour?.title || 'Six Flags Christmas in the Park',
-          departureDate: sampleDate?.departure_date || '2026-12-26',
-          departureTime: sampleDate?.departure_time || '05:00 AM',
-          departurePlace: sampleDate?.departure_place || 'Parque Juárez, Frente a Woolworth',
-          adultSeats: 2,
-          childSeats: 1,
-          lapInfants: 0,
-        });
+        const sampleCardMedia = sampleTour?.card_media_id
+          ? mediaList.find((m) => String(m.id) === String(sampleTour.card_media_id))
+          : null;
+        const sampleTourImg = sampleCardMedia?.file_url || sampleTour?.image_url || '';
+
+        const dataUrl =
+          previewTicketMode === 'story'
+            ? await generateStoryShareDataUrl({
+                tourImageUrl: sampleTourImg,
+                templateUrl: previewTemplateInfo.url,
+                tourTitle: sampleTour?.title || 'Veracruz 2 días: Chachalacas y Puerto',
+                departureDate: sampleDate?.departure_date || '2026-12-19',
+                transportType: sampleTour?.transport_type || 'Autobús',
+              })
+            : await generateBoardingPassDataUrl({
+                templateUrl: previewTemplateInfo.url,
+                tourImageUrl: sampleTourImg,
+                folio: 'TT-2026-7K4M9P',
+                holderName: 'María Fernanda López Hernández',
+                tourTitle: sampleTour?.title || 'Veracruz 2 días: Chachalacas y Puerto',
+                departureDate: sampleDate?.departure_date || '2026-12-19',
+                departureTime: sampleDate?.departure_time || '05:00 AM',
+                departurePlace:
+                  sampleDate?.departure_place || 'Parque Juárez (frente a Woolworth)',
+                returnDate: sampleDate?.return_date || '2026-12-20',
+                returnTime: sampleDate?.return_time || '11:30 PM',
+                transportType: sampleTour?.transport_type || 'Autobús',
+                hotelName: sampleTour?.hotel_name || '',
+                hotelStars: sampleTour?.hotel_stars || 0,
+                adultSeats: 2,
+                childSeats: 1,
+                lapInfants: 0,
+                paymentStatus: previewTicketMode === 'liquidado' ? 'liquidado' : 'apartado',
+              });
 
         if (!cancelled) {
           setLiveTicketPreviewUrl(dataUrl);
@@ -1585,7 +1946,7 @@ export default function AgencyPanel({
     return () => {
       cancelled = true;
     };
-  }, [activeTab, previewTemplateInfo.url, previewSampleTourId, tours, tourDates]);
+  }, [activeTab, previewTemplateInfo.url, previewSampleTourId, previewTicketMode, tours, tourDates, mediaList]);
 
   const handleSetActiveTicketTemplate = async (templateId, labelText = '') => {
     clearMessages();
@@ -2000,23 +2361,39 @@ export default function AgencyPanel({
   const excelAvailableDates = useMemo(() => {
     const dateSet = new Set();
     enrichedReservations.forEach((r) => {
-      if (excelTourFilter !== 'ALL' && String(r.tour_id) !== String(excelTourFilter)) return;
+      if (hideArchivedInExcel && r.isInactiveOrDeletedTour) return;
+      if (excelTourFilter !== 'ALL') {
+        if (String(excelTourFilter).startsWith('DELETED::')) {
+          const targetTitle = String(excelTourFilter).slice('DELETED::'.length);
+          if (!r.isDeletedTour || r.tourTitle !== targetTitle) return;
+        } else if (String(r.tour_id) !== String(excelTourFilter)) {
+          return;
+        }
+      }
       if (r.departureDate) dateSet.add(r.departureDate);
     });
     return Array.from(dateSet).sort();
-  }, [enrichedReservations, excelTourFilter]);
+  }, [enrichedReservations, excelTourFilter, hideArchivedInExcel]);
 
   const excelRows = useMemo(() => {
     return enrichedReservations.filter((r) => {
-      if (excelTourFilter !== 'ALL' && String(r.tour_id) !== String(excelTourFilter)) {
+      if (hideArchivedInExcel && r.isInactiveOrDeletedTour) {
         return false;
+      }
+      if (excelTourFilter !== 'ALL') {
+        if (String(excelTourFilter).startsWith('DELETED::')) {
+          const targetTitle = String(excelTourFilter).slice('DELETED::'.length);
+          if (!r.isDeletedTour || r.tourTitle !== targetTitle) return false;
+        } else if (String(r.tour_id) !== String(excelTourFilter)) {
+          return false;
+        }
       }
       if (excelDateFilter !== 'ALL' && r.departureDate !== excelDateFilter) {
         return false;
       }
       return true;
     });
-  }, [enrichedReservations, excelTourFilter, excelDateFilter]);
+  }, [enrichedReservations, excelTourFilter, excelDateFilter, hideArchivedInExcel]);
 
   const excelTotals = useMemo(() => {
     return excelRows.reduce(
@@ -2036,9 +2413,10 @@ export default function AgencyPanel({
   }, [enrichedReservations, excelDetailId]);
 
   const copyQuickText = async (value, key, label = '') => {
-    try {
-      const text = String(value ?? '');
-      await navigator.clipboard.writeText(text);
+    clearMessages();
+    const text = String(value ?? '');
+    const copied = await copyTextReliable(text);
+    if (copied) {
       setCopiedKey(key);
       if (label) {
         setFeedback(`Copiado (${label}): ${text}`);
@@ -2046,8 +2424,8 @@ export default function AgencyPanel({
       window.setTimeout(() => {
         setCopiedKey((prev) => (prev === key ? '' : prev));
       }, 1500);
-    } catch {
-      setErrorMsg('No se pudo copiar al portapapeles.');
+    } else {
+      setErrorMsg('No se pudo copiar al portapapeles en este navegador.');
     }
   };
 
@@ -2078,6 +2456,36 @@ export default function AgencyPanel({
   };
 
 
+
+  const handleDownloadContractPdf = async (res) => {
+    if (!res) return;
+    clearMessages();
+    setDownloadingContractId(res.id);
+    try {
+      const linkedTour = res.tour || toursById[String(res.tour_id)] || null;
+      const linkedDate =
+        tourDates.find((d) => res.tour_date_id && String(d.id) === String(res.tour_date_id)) ||
+        tourDates.find(
+          (d) =>
+            String(d.tour_id) === String(res.tour_id) &&
+            String(d.departure_date || '').slice(0, 10) ===
+              String(res.departureDate || '').slice(0, 10)
+        ) ||
+        null;
+
+      const { filename } = await downloadContractPdf({
+        reservation: res,
+        tour: linkedTour,
+        tourDate: linkedDate,
+        brandInfo: BRAND_INFO,
+      });
+      setFeedback(`Contrato descargado: ${filename}`);
+    } catch (err) {
+      setErrorMsg(err?.message || 'No se pudo generar el contrato en PDF.');
+    } finally {
+      setDownloadingContractId(null);
+    }
+  };
 
   const renderReservationDetail = (res) => {
     if (!res) {
@@ -2147,6 +2555,11 @@ export default function AgencyPanel({
                   {res.pendingPayments.length} comprobante(s) por validar
                 </span>
               )}
+              {res.isDeletedTour && (
+                <span className="rounded-full bg-slate-200 px-2.5 py-0.5 text-slate-700">
+                  Tour eliminado (historial)
+                </span>
+              )}
             </div>
             <h3 className="mt-1 text-xl font-bold text-slate-900">
               {res.holder_name || 'Sin nombre'}
@@ -2177,12 +2590,41 @@ export default function AgencyPanel({
                 Notificar último abono (WA + Correo)
               </button>
             )}
+            {res.folio && (
+              <button
+                type="button"
+                onClick={() =>
+                  copyQuickText(
+                    buildReservationDirectLink(res.folio),
+                    `res-link-${res.id}`,
+                    'Enlace privado del cliente'
+                  )
+                }
+                className="rounded-lg border px-3 py-1.5 text-xs font-semibold transition"
+                style={{
+                  backgroundColor: copiedKey === `res-link-${res.id}` ? '#059669' : '#f8fafc',
+                  borderColor: copiedKey === `res-link-${res.id}` ? '#059669' : '#cbd5e1',
+                  color: copiedKey === `res-link-${res.id}` ? '#ffffff' : '#334155',
+                }}
+                title="Copia el enlace privado para que el cliente consulte o abone a su reservación"
+              >
+                {copiedKey === `res-link-${res.id}` ? '✓ Enlace copiado' : 'Copiar enlace cliente'}
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={downloadingContractId === res.id}
+              onClick={() => handleDownloadContractPdf(res)}
+              className="rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 disabled:opacity-50"
+              title="Genera y descarga el contrato formal en PDF con datos y firma"
+            >
+              {downloadingContractId === res.id ? 'Generando PDF...' : 'Contrato PDF'}
+            </button>
             {res.signature_url && (
               <button
                 type="button"
                 onClick={() => {
                   setPreviewModal({ url: res.signature_url, title: `Firma · ${res.folio}` });
-                  setPreviewZoom(1);
                 }}
                 className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
               >
@@ -2201,10 +2643,6 @@ export default function AgencyPanel({
         </div>
 
         <div className="grid gap-3 rounded-xl bg-slate-50 p-4 text-sm sm:grid-cols-2">
-          <div>
-            <span className="font-semibold text-slate-700">CURP:</span>{' '}
-            <span className="font-mono text-slate-800">{res.curp || '—'}</span>
-          </div>
           <div>
             <span className="font-semibold text-slate-700">Teléfono:</span>{' '}
             <span className="text-slate-800">{res.phone || '—'}</span>
@@ -2334,11 +2772,10 @@ export default function AgencyPanel({
                           <button
                             type="button"
                             onClick={() => {
-                              setPreviewModal({
+                              openPreviewModal({
                                 url: pay.receipt_url,
                                 title: `Comprobante (${pay.payment_type || 'abono'}) · ${res.folio}`,
                               });
-                              setPreviewZoom(1);
                             }}
                             className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                           >
@@ -2426,11 +2863,10 @@ export default function AgencyPanel({
               <button
                 type="button"
                 onClick={() => {
-                  setPreviewModal({
+                  openPreviewModal({
                     url: res.receipt_url,
                     title: `Comprobante inicial · ${res.folio}`,
                   });
-                  setPreviewZoom(1);
                 }}
                 className="rounded-lg border border-slate-300 px-3 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
               >
@@ -2654,11 +3090,7 @@ export default function AgencyPanel({
         <div className="mt-4 flex flex-wrap gap-2">
           <button
             type="button"
-            onClick={() => {
-              setActiveTab('pending');
-              setSelectedReservationId(null);
-              setMobileDetailOpen(false);
-            }}
+            onClick={() => switchAgencyTab('pending')}
             className={`flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold transition ${
               activeTab === 'pending'
                 ? 'bg-blue-600 text-white shadow-sm'
@@ -2681,11 +3113,7 @@ export default function AgencyPanel({
 
           <button
             type="button"
-            onClick={() => {
-              setActiveTab('all');
-              setSelectedReservationId(null);
-              setMobileDetailOpen(false);
-            }}
+            onClick={() => switchAgencyTab('all')}
             className={`rounded-xl px-4 py-2 text-xs font-semibold transition ${
               activeTab === 'all'
                 ? 'bg-blue-600 text-white shadow-sm'
@@ -2697,7 +3125,7 @@ export default function AgencyPanel({
 
           <button
             type="button"
-            onClick={() => setActiveTab('excel')}
+            onClick={() => switchAgencyTab('excel')}
             className={`rounded-xl px-4 py-2 text-xs font-semibold transition ${
               activeTab === 'excel'
                 ? 'bg-blue-600 text-white shadow-sm'
@@ -2709,7 +3137,7 @@ export default function AgencyPanel({
 
           <button
             type="button"
-            onClick={() => setActiveTab('tours')}
+            onClick={() => switchAgencyTab('tours')}
             className={`rounded-xl px-4 py-2 text-xs font-semibold transition ${
               activeTab === 'tours'
                 ? 'bg-blue-600 text-white shadow-sm'
@@ -2721,7 +3149,7 @@ export default function AgencyPanel({
 
           <button
             type="button"
-            onClick={() => setActiveTab('media')}
+            onClick={() => switchAgencyTab('media')}
             className={`rounded-xl px-4 py-2 text-xs font-semibold transition ${
               activeTab === 'media'
                 ? 'bg-blue-600 text-white shadow-sm'
@@ -2733,7 +3161,7 @@ export default function AgencyPanel({
 
           <button
             type="button"
-            onClick={() => setActiveTab('promos')}
+            onClick={() => switchAgencyTab('promos')}
             className={`rounded-xl px-4 py-2 text-xs font-semibold transition ${
               activeTab === 'promos'
                 ? 'bg-blue-600 text-white shadow-sm'
@@ -2772,7 +3200,7 @@ export default function AgencyPanel({
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Folio, titular, CURP, teléfono, correo, emergencia o asistentes..."
+                  placeholder="Folio, titular, teléfono, correo, emergencia o asistentes..."
                   className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm"
                 />
               </div>
@@ -2785,12 +3213,36 @@ export default function AgencyPanel({
                   onChange={(e) => setTourFilter(e.target.value)}
                   className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
                 >
-                  <option value="ALL">Todos los tours</option>
-                  {tours.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.title}
-                    </option>
-                  ))}
+                  <option value="ALL">
+                    {hideArchivedInRes ? 'Todos los tours activos' : 'Todos los tours'}
+                  </option>
+                  {activeToursList.length > 0 && (
+                    <optgroup label="Tours activos">
+                      {activeToursList.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.title}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {!hideArchivedInRes && archivedToursList.length > 0 && (
+                    <optgroup label="Tours archivados / ocultos">
+                      {archivedToursList.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.title} (Archivado)
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {!hideArchivedInRes && deletedTourTitles.length > 0 && (
+                    <optgroup label="Tours eliminados (solo historial)">
+                      {deletedTourTitles.map((title) => (
+                        <option key={`del-${title}`} value={`DELETED::${title}`}>
+                          {title} (Eliminado)
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
                 </select>
               </div>
               <div>
@@ -2809,6 +3261,34 @@ export default function AgencyPanel({
                   <option value="Saldo a favor">Saldo a favor</option>
                 </select>
               </div>
+              {(archivedToursList.length > 0 || deletedTourTitles.length > 0) && (
+                <div className="sm:col-span-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5 text-xs">
+                  <label className="flex cursor-pointer items-center gap-2 font-semibold text-slate-700">
+                    <input
+                      type="checkbox"
+                      checked={hideArchivedInRes}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setHideArchivedInRes(checked);
+                        if (
+                          checked &&
+                          tourFilter !== 'ALL' &&
+                          (String(tourFilter).startsWith('DELETED::') ||
+                            toursById[String(tourFilter)]?.is_active === false)
+                        ) {
+                          setTourFilter('ALL');
+                        }
+                      }}
+                    />
+                    <span>
+                      Ocultar reservaciones de tours archivados o eliminados ({archivedToursList.length + deletedTourTitles.length})
+                    </span>
+                  </label>
+                  <span className="text-[11px] text-slate-500">
+                    Las reservaciones se conservan intactas; puedes filtrarlas u ocultarlas cuando quieras.
+                  </span>
+                </div>
+              )}
             </div>
           )}
 
@@ -2910,6 +3390,11 @@ export default function AgencyPanel({
                               {res.pendingPayments.length} comprobante(s) por validar
                             </span>
                           )}
+                          {res.isDeletedTour && (
+                            <span className="rounded-full bg-slate-200 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
+                              Tour eliminado
+                            </span>
+                          )}
                         </div>
                         {isMobile && (
                           <span className="text-[11px] font-bold text-blue-600">
@@ -2943,6 +3428,28 @@ export default function AgencyPanel({
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              {(archivedToursList.length > 0 || deletedTourTitles.length > 0) && (
+                <label className="flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={hideArchivedInExcel}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setHideArchivedInExcel(checked);
+                      if (
+                        checked &&
+                        excelTourFilter !== 'ALL' &&
+                        (String(excelTourFilter).startsWith('DELETED::') ||
+                          toursById[String(excelTourFilter)]?.is_active === false)
+                      ) {
+                        setExcelTourFilter('ALL');
+                        setExcelDateFilter('ALL');
+                      }
+                    }}
+                  />
+                  <span>Ocultar archivados / eliminados</span>
+                </label>
+              )}
               <select
                 value={excelTourFilter}
                 onChange={(e) => {
@@ -2951,12 +3458,36 @@ export default function AgencyPanel({
                 }}
                 className="rounded-xl border border-slate-300 px-3 py-2 text-xs"
               >
-                <option value="ALL">Todos los tours</option>
-                {tours.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.title}
-                  </option>
-                ))}
+                <option value="ALL">
+                  {hideArchivedInExcel ? 'Todos los tours activos' : 'Todos los tours'}
+                </option>
+                {activeToursList.length > 0 && (
+                  <optgroup label="Tours activos">
+                    {activeToursList.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.title}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {!hideArchivedInExcel && archivedToursList.length > 0 && (
+                  <optgroup label="Tours archivados / ocultos">
+                    {archivedToursList.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.title} (Archivado)
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {!hideArchivedInExcel && deletedTourTitles.length > 0 && (
+                  <optgroup label="Tours eliminados (solo historial)">
+                    {deletedTourTitles.map((title) => (
+                      <option key={`excel-del-${title}`} value={`DELETED::${title}`}>
+                        {title} (Eliminado)
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
               </select>
               {excelAvailableDates.length > 0 && (
                 <select
@@ -3074,7 +3605,7 @@ export default function AgencyPanel({
                       <td className="px-3 py-2.5 align-middle text-right whitespace-nowrap">
                         <button
                           type="button"
-                          onClick={() => setExcelDetailId(r.id)}
+                          onClick={() => openExcelDetail(r.id)}
                           className="rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-700"
                           title="Ver información completa de esta reservación"
                         >
@@ -3186,6 +3717,25 @@ export default function AgencyPanel({
               <div className="grid gap-3 sm:grid-cols-2">
                 <div>
                   <label className="block text-xs font-bold text-slate-700">
+                    Tipo de transporte inicial *
+                  </label>
+                  <select
+                    value={tourForm.transport_type}
+                    onChange={(e) =>
+                      setTourForm((p) => ({ ...p, transport_type: e.target.value }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+                  >
+                    {TRANSPORT_TYPE_OPTIONS.map((opt) => (
+                      <option key={opt} value={opt}>
+                        {opt}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700">
                     Imagen para la ficha (desde galería)
                   </label>
                   <select
@@ -3193,7 +3743,7 @@ export default function AgencyPanel({
                     onChange={(e) =>
                       setTourForm((p) => ({ ...p, card_media_id: e.target.value }))
                     }
-                    className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                    className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
                   >
                     <option value="">Sin imagen seleccionada</option>
                     {mediaList
@@ -3205,19 +3755,19 @@ export default function AgencyPanel({
                       ))}
                   </select>
                 </div>
+              </div>
 
-                <div className="flex items-end pb-2">
-                  <label className="flex cursor-pointer items-center gap-2 text-xs font-bold text-slate-700">
-                    <input
-                      type="checkbox"
-                      checked={tourForm.is_active}
-                      onChange={(e) =>
-                        setTourForm((p) => ({ ...p, is_active: e.target.checked }))
-                      }
-                    />
-                    Tour activo en catálogo público
-                  </label>
-                </div>
+              <div>
+                <label className="flex cursor-pointer items-center gap-2 text-xs font-bold text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={tourForm.is_active}
+                    onChange={(e) =>
+                      setTourForm((p) => ({ ...p, is_active: e.target.checked }))
+                    }
+                  />
+                  Tour activo en catálogo público
+                </label>
               </div>
             </div>
 
@@ -3290,35 +3840,109 @@ export default function AgencyPanel({
 
               {/* Configuración automática de hospedaje cuando se marca Hospedaje */}
               {tourFormHasLodging && (
-                <div className="mt-2 space-y-2 rounded-xl border border-indigo-200 bg-indigo-50/70 p-3.5 text-xs">
-                  <p className="font-extrabold text-indigo-950">
-                    Configuración de hospedaje activada
-                  </p>
-                  <p className="text-[11px] text-indigo-900">
-                    Habitaciones privadas (2 camas matrimoniales): mínimo 2 personas y máximo 4 personas totales (incluyendo niños en piernas). Menores de 10 años no pagan hospedaje.
-                  </p>
-                  <div className="max-w-xs">
-                    <label className="block text-xs font-bold text-indigo-950">
-                      Costo de hospedaje por persona ($) *
-                    </label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="0"
-                      required={tourFormHasLodging}
-                      placeholder="Ej. 800"
-                      value={tourForm.lodging_cost_per_person}
-                      onChange={(e) =>
-                        setTourForm((p) => ({
-                          ...p,
-                          lodging_cost_per_person: e.target.value,
-                        }))
-                      }
-                      className="mt-1 w-full rounded-xl border border-indigo-300 bg-white px-3 py-2 text-sm font-semibold"
-                    />
+                <div className="mt-2 space-y-3 rounded-xl border border-indigo-200 bg-indigo-50/70 p-4 text-xs">
+                  <div>
+                    <p className="font-extrabold text-indigo-950">
+                      Configuración de hospedaje y hotel sede
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-indigo-900">
+                      Habitaciones privadas (2 camas matrimoniales): mínimo 2 y máximo 4 personas totales (incluyendo niños en piernas). Menores de 10 años no pagan hospedaje.
+                    </p>
                   </div>
+
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="block text-xs font-bold text-indigo-950">
+                        Costo de hospedaje por persona ($) *
+                      </label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        required={tourFormHasLodging}
+                        placeholder="Ej. 800"
+                        value={tourForm.lodging_cost_per_person}
+                        onChange={(e) =>
+                          setTourForm((p) => ({
+                            ...p,
+                            lodging_cost_per_person: e.target.value,
+                          }))
+                        }
+                        className="mt-1 w-full rounded-xl border border-indigo-300 bg-white px-3 py-2 text-sm font-semibold"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-bold text-indigo-950">
+                        Categoría del hotel (estrellas)
+                      </label>
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5 rounded-xl border border-indigo-200 bg-white px-2.5 py-1.5">
+                        {[1, 2, 3, 4, 5].map((starVal) => {
+                          const currentStars = Number(tourForm.hotel_stars) || 0;
+                          const activeStar = starVal <= currentStars;
+                          return (
+                            <button
+                              key={starVal}
+                              type="button"
+                              onClick={() =>
+                                setTourForm((p) => ({
+                                  ...p,
+                                  hotel_stars:
+                                    Number(p.hotel_stars) === starVal ? '' : String(starVal),
+                                }))
+                              }
+                              className="rounded-md px-1.5 py-0.5 text-lg leading-none transition hover:scale-110"
+                              style={{
+                                color: activeStar ? '#f59e0b' : '#cbd5e1',
+                                cursor: 'pointer',
+                              }}
+                              title={`${starVal} estrella${starVal === 1 ? '' : 's'}`}
+                            >
+                              ★
+                            </button>
+                          );
+                        })}
+                        <span className="ml-1 text-[11px] font-bold text-slate-600">
+                          {Number(tourForm.hotel_stars) > 0
+                            ? `${tourForm.hotel_stars} estrella${Number(tourForm.hotel_stars) === 1 ? '' : 's'}`
+                            : 'Sin definir'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-bold text-indigo-950">
+                        Nombre del hotel
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Ej. Hotel Real Guanajuato / Gran Hotel Diligencias"
+                        value={tourForm.hotel_name}
+                        onChange={(e) =>
+                          setTourForm((p) => ({ ...p, hotel_name: e.target.value }))
+                        }
+                        className="mt-1 w-full rounded-xl border border-indigo-300 bg-white px-3 py-2 text-sm"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-bold text-indigo-950">
+                        Dirección del hotel
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Ej. Positos 39, Zona Centro, Guanajuato, Gto."
+                        value={tourForm.hotel_address}
+                        onChange={(e) =>
+                          setTourForm((p) => ({ ...p, hotel_address: e.target.value }))
+                        }
+                        className="mt-1 w-full rounded-xl border border-indigo-300 bg-white px-3 py-2 text-sm"
+                      />
+                    </div>
+                  </div>
+
                   <p className="text-[11px] text-indigo-800">
-                    Este monto se descontará automáticamente del <strong>Precio normal</strong> para calcular el precio de niños menores de 10 años con asiento.
+                    Las estrellas se mostrarán en la presentación del viaje y el nombre/dirección del hotel se llenarán automáticamente en el contrato PDF.
                   </p>
                 </div>
               )}
@@ -3544,7 +4168,7 @@ export default function AgencyPanel({
                       <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
                         <div>
                           <label className="block text-[10px] font-bold uppercase text-slate-500">
-                            Fecha de salida
+                            Fecha de salida *
                           </label>
                           <input
                             type="date"
@@ -3557,7 +4181,7 @@ export default function AgencyPanel({
                         </div>
                         <div>
                           <label className="block text-[10px] font-bold uppercase text-slate-500">
-                            Hora salida
+                            Hora salida *
                           </label>
                           <input
                             type="text"
@@ -3571,11 +4195,39 @@ export default function AgencyPanel({
                         </div>
                         <div>
                           <label className="block text-[10px] font-bold uppercase text-slate-500">
-                            Lugar de salida
+                            Fecha de regreso *
+                          </label>
+                          <input
+                            type="date"
+                            min={dt.departure_date || undefined}
+                            value={dt.return_date || ''}
+                            onChange={(e) =>
+                              handleDateRowChange(dateIdx, 'return_date', e.target.value)
+                            }
+                            className="mt-1 w-full rounded-xl border border-slate-300 px-2.5 py-1.5 text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold uppercase text-slate-500">
+                            Hora aprox. regreso *
                           </label>
                           <input
                             type="text"
-                            placeholder="Ej. Parque Juárez"
+                            placeholder="Ej. 11:30 PM"
+                            value={dt.return_time || ''}
+                            onChange={(e) =>
+                              handleDateRowChange(dateIdx, 'return_time', e.target.value)
+                            }
+                            className="mt-1 w-full rounded-xl border border-slate-300 px-2.5 py-1.5 text-xs"
+                          />
+                        </div>
+                        <div className="sm:col-span-2 lg:col-span-3">
+                          <label className="block text-[10px] font-bold uppercase text-slate-500">
+                            Lugar de salida y regreso
+                          </label>
+                          <input
+                            type="text"
+                            placeholder="Ej. Parque Juárez (frente a Woolworth)"
                             value={dt.departure_place}
                             onChange={(e) =>
                               handleDateRowChange(dateIdx, 'departure_place', e.target.value)
@@ -3629,18 +4281,47 @@ export default function AgencyPanel({
             </div>
           </form>
 
-          {/* Lista de Tours existentes con Ver / Editar / Eliminar */}
+          {/* Lista de Tours existentes con filtro Activos / Archivados / Todos y botón rápido Archivar */}
           <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-            <div className="flex items-center justify-between">
-              <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                Tours existentes ({tours.length})
-              </h4>
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                  Tours existentes ({filteredToursForList.length} de {tours.length})
+                </h4>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  { id: 'active', label: `Activos (${activeToursList.length})` },
+                  { id: 'archived', label: `Archivados (${archivedToursList.length})` },
+                  { id: 'all', label: `Todos (${tours.length})` },
+                ].map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setTourListFilter(opt.id)}
+                    className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition ${
+                      tourListFilter === opt.id
+                        ? 'bg-blue-600 text-white shadow-sm'
+                        : 'border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
-            {tours.length === 0 ? (
-              <p className="text-xs text-slate-500">Aún no hay tours registrados.</p>
+            {filteredToursForList.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-4 text-xs text-slate-500">
+                {tourListFilter === 'active'
+                  ? 'No hay tours activos en este momento.'
+                  : tourListFilter === 'archived'
+                  ? 'No tienes tours archivados. Cuando un viaje termine, usa el botón "Archivar" para ocultarlo sin borrar sus reservaciones.'
+                  : 'Aún no hay tours registrados.'}
+              </div>
             ) : (
-              tours.map((t) => {
+              filteredToursForList.map((t) => {
                 const priceInfo = getTourDisplayPrices(t);
                 const datesOfTour = tourDates.filter(
                   (d) => String(d.tour_id) === String(t.id)
@@ -3648,11 +4329,23 @@ export default function AgencyPanel({
                 const activeDatesCount = datesOfTour.filter(
                   (d) => d.is_active !== false
                 ).length;
+                const todayISO = getLocalTodayISO();
+                const allDatesPassed =
+                  datesOfTour.length > 0 &&
+                  datesOfTour.every(
+                    (d) =>
+                      d.departure_date &&
+                      String(d.departure_date).slice(0, 10) < todayISO
+                  );
+                const tourResCount = reservations.filter(
+                  (r) => String(r.tour_id) === String(t.id)
+                ).length;
                 const hasLodging = tourHasLodging(t);
                 const cardMedia = mediaList.find(
                   (m) => String(m.id) === String(t.card_media_id)
                 );
                 const thumbUrl = cardMedia?.file_url || t.image_url || '';
+                const isArchived = t.is_active === false;
 
                 return (
                   <div
@@ -3660,6 +4353,8 @@ export default function AgencyPanel({
                     className={`space-y-2.5 rounded-xl border p-3.5 text-xs transition ${
                       String(tourForm.id) === String(t.id)
                         ? 'border-blue-500 bg-blue-50/30'
+                        : isArchived
+                        ? 'border-slate-200 bg-slate-50/80'
                         : 'border-slate-200 bg-white'
                     }`}
                   >
@@ -3668,7 +4363,9 @@ export default function AgencyPanel({
                         <img
                           src={thumbUrl}
                           alt={t.title}
-                          className="h-14 w-16 shrink-0 rounded-lg border border-slate-200 object-cover"
+                          className={`h-14 w-16 shrink-0 rounded-lg border border-slate-200 object-cover ${
+                            isArchived ? 'opacity-75 grayscale' : ''
+                          }`}
                           style={{
                             objectPosition: focalToObjectPosition(
                               t.card_media_id ? mediaFocalPoints?.[String(t.card_media_id)] : 'center'
@@ -3680,16 +4377,26 @@ export default function AgencyPanel({
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span
                             className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                              t.is_active === false
-                                ? 'bg-slate-200 text-slate-600'
+                              isArchived
+                                ? 'bg-slate-200 text-slate-700'
                                 : 'bg-emerald-100 text-emerald-800'
                             }`}
                           >
-                            {t.is_active === false ? 'Oculto' : 'Activo'}
+                            {isArchived ? 'Archivado' : 'Activo'}
                           </span>
+                          {!isArchived && allDatesPassed && (
+                            <span className="rounded-full bg-orange-100 px-2 py-0.5 text-[10px] font-bold text-orange-800">
+                              Fechas pasadas
+                            </span>
+                          )}
+                          {t.transport_type && (
+                            <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-bold text-slate-700">
+                              {t.transport_type}
+                            </span>
+                          )}
                           {hasLodging && (
                             <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[10px] font-bold text-indigo-800">
-                              Hospedaje
+                              Hospedaje{Number(t.hotel_stars) > 0 ? ` · ${formatHotelStars(t.hotel_stars)}` : ''}
                             </span>
                           )}
                           {priceInfo.hasMultiplePackages && (
@@ -3705,7 +4412,10 @@ export default function AgencyPanel({
                             : `Normal: ${formatMXN(priceInfo.minNormalPrice)} · Cliente: ${formatMXN(priceInfo.minClientPrice)}`}
                         </p>
                         <p className="mt-0.5 text-[11px] text-slate-500">
-                          {activeDatesCount} fecha(s) activa(s) de {datesOfTour.length} configurada(s)
+                          {activeDatesCount} fecha(s) activa(s) de {datesOfTour.length} ·{' '}
+                          <strong>
+                            {tourResCount} reserva{tourResCount === 1 ? '' : 's'}
+                          </strong>
                         </p>
                       </div>
                     </div>
@@ -3713,23 +4423,40 @@ export default function AgencyPanel({
                     <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-slate-100 pt-2">
                       <button
                         type="button"
-                        onClick={() => setViewingTourId(t.id)}
-                        className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-1 font-semibold text-blue-800 hover:bg-blue-100"
+                        onClick={() => openViewingTour(t.id)}
+                        className="rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 font-semibold text-blue-800 hover:bg-blue-100"
                       >
                         Ver
                       </button>
                       <button
                         type="button"
                         onClick={() => handleEditTourClick(t)}
-                        className="rounded-lg border border-slate-300 bg-white px-3 py-1 font-semibold text-slate-700 hover:bg-slate-50"
+                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-semibold text-slate-700 hover:bg-slate-50"
                       >
                         Editar
                       </button>
                       <button
                         type="button"
                         disabled={busy}
+                        onClick={() => handleToggleTourActive(t)}
+                        className={`rounded-lg px-2.5 py-1 font-semibold text-white transition disabled:opacity-50 ${
+                          isArchived
+                            ? 'bg-emerald-600 hover:bg-emerald-700'
+                            : 'bg-amber-600 hover:bg-amber-700'
+                        }`}
+                        title={
+                          isArchived
+                            ? 'Volver a mostrar este tour en el catálogo y lista activa'
+                            : 'Ocultar este tour del catálogo y de la lista activa sin borrar sus reservaciones'
+                        }
+                      >
+                        {isArchived ? 'Reactivar' : 'Archivar'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
                         onClick={() => handleDeleteTour(t)}
-                        className="rounded-lg bg-rose-600 px-3 py-1 font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                        className="rounded-lg bg-rose-600 px-2.5 py-1 font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
                       >
                         Eliminar
                       </button>
@@ -3737,6 +4464,21 @@ export default function AgencyPanel({
                   </div>
                 );
               })
+            )}
+
+            {tourListFilter === 'active' && archivedToursList.length > 0 && (
+              <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
+                <span>
+                  Hay <strong>{archivedToursList.length}</strong> tour(s) archivado(s) oculto(s).
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setTourListFilter('archived')}
+                  className="font-bold text-blue-700 underline hover:text-blue-900"
+                >
+                  Ver archivados
+                </button>
+              </div>
             )}
           </div>
         </div>
@@ -3902,16 +4644,37 @@ export default function AgencyPanel({
                   </div>
                 </div>
 
-                <div className="flex min-h-[190px] items-center justify-center rounded-xl border border-slate-200 bg-white p-3">
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { id: 'apartado', label: 'Pase: Apartado (QR)' },
+                    { id: 'liquidado', label: 'Pase: Liquidado (QR)' },
+                    { id: 'story', label: 'Historia / Estado (9:16)' },
+                  ].map((modeOpt) => (
+                    <button
+                      key={modeOpt.id}
+                      type="button"
+                      onClick={() => setPreviewTicketMode(modeOpt.id)}
+                      className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition ${
+                        previewTicketMode === modeOpt.id
+                          ? 'bg-indigo-600 text-white shadow-sm'
+                          : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      {modeOpt.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex min-h-[220px] items-center justify-center rounded-xl border border-slate-200 bg-white p-3">
                   {generatingTicketPreview ? (
                     <p className="text-xs font-semibold text-slate-500">
-                      Generando vista previa del boleto...
+                      Generando vista previa...
                     </p>
                   ) : liveTicketPreviewUrl ? (
                     <img
                       src={liveTicketPreviewUrl}
                       alt="Vista previa de boleto"
-                      className="max-h-72 w-auto max-w-full rounded-lg border border-slate-200 shadow-sm"
+                      className="max-h-[420px] w-auto max-w-full rounded-xl border border-slate-200 shadow-md"
                     />
                   ) : (
                     <p className="text-xs text-slate-500">
@@ -3995,11 +4758,10 @@ export default function AgencyPanel({
                             <button
                               type="button"
                               onClick={() => {
-                                setPreviewModal({
+                                openPreviewModal({
                                   url: m.file_url,
                                   title: `Plantilla de boleto · ${m.title || 'Sin título'}`,
                                 });
-                                setPreviewZoom(1);
                               }}
                               className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-semibold text-slate-700 hover:bg-slate-50"
                             >
@@ -4215,11 +4977,10 @@ export default function AgencyPanel({
                                 onPointerDown={(e) => e.stopPropagation()}
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  setPreviewModal({
+                                  openPreviewModal({
                                     url: m.file_url,
                                     title: `Foto · ${m.title || 'Sin título'}`,
                                   });
-                                  setPreviewZoom(1);
                                 }}
                                 className="rounded-lg bg-slate-900/75 px-2 py-1 text-[10px] font-semibold text-white hover:bg-slate-900"
                                 style={{ position: 'absolute', right: '8px', bottom: '8px', cursor: 'pointer' }}
@@ -4433,11 +5194,24 @@ export default function AgencyPanel({
                   className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
                 >
                   <option value="">Todos los viajes disponibles</option>
-                  {tours.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      Solo: {t.title}
-                    </option>
-                  ))}
+                  {activeToursList.length > 0 && (
+                    <optgroup label="Tours activos">
+                      {activeToursList.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          Solo: {t.title}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {archivedToursList.length > 0 && (
+                    <optgroup label="Tours archivados / ocultos">
+                      {archivedToursList.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          Solo: {t.title} (Archivado)
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
                 </select>
               </div>
 
@@ -4725,7 +5499,7 @@ export default function AgencyPanel({
           >
             <button
               type="button"
-              onClick={() => setMobileDetailOpen(false)}
+              onClick={closeMobileDetail}
               className="rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-bold text-white"
             >
               ← Volver a la lista
@@ -4774,7 +5548,7 @@ export default function AgencyPanel({
 
         return (
           <div
-            onClick={() => setViewingTourId(null)}
+            onClick={closeViewingTour}
             style={{
               position: 'fixed',
               inset: 0,
@@ -4815,7 +5589,7 @@ export default function AgencyPanel({
                 </div>
                 <button
                   type="button"
-                  onClick={() => setViewingTourId(null)}
+                  onClick={closeViewingTour}
                   className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white"
                 >
                   Cerrar
@@ -4854,10 +5628,30 @@ export default function AgencyPanel({
                       </span>
                     ))}
                   </div>
+                  <p className="mt-2 font-semibold text-slate-700">
+                    Transporte inicial: <strong>{viewingTour.transport_type || 'Autobús'}</strong>
+                  </p>
                   {viewHasLodging && (
-                    <p className="mt-2 font-semibold text-indigo-900">
-                      Costo de hospedaje por persona: {formatMXN(viewingTour.lodging_cost_per_person || 0)} (se descuenta del precio normal para menores de 10 años). Máximo 4 personas por habitación privada.
-                    </p>
+                    <div className="mt-2 space-y-1 rounded-lg border border-indigo-200 bg-indigo-50/70 p-2.5 text-indigo-950">
+                      {viewingTour.hotel_name && (
+                        <p className="font-bold">
+                          Hotel: {viewingTour.hotel_name}{' '}
+                          {Number(viewingTour.hotel_stars) > 0 && (
+                            <span className="text-amber-500">
+                              {formatHotelStars(viewingTour.hotel_stars)}
+                            </span>
+                          )}
+                        </p>
+                      )}
+                      {viewingTour.hotel_address && (
+                        <p className="text-[11px] text-indigo-900">
+                          Dirección: {viewingTour.hotel_address}
+                        </p>
+                      )}
+                      <p className="text-[11px] font-semibold text-indigo-900">
+                        Costo de hospedaje por persona: {formatMXN(viewingTour.lodging_cost_per_person || 0)} (descontado del precio normal para menores de 10 años).
+                      </p>
+                    </div>
                   )}
                 </div>
               )}
@@ -4923,8 +5717,14 @@ export default function AgencyPanel({
                         >
                           <div>
                             <p className="font-bold text-slate-900">
-                              {d.departure_date} · {d.departure_time || 'Hora por definir'}
+                              Salida: {d.departure_date} · {d.departure_time || 'Hora por definir'}
                             </p>
+                            {d.return_date && (
+                              <p className="text-[11px] font-semibold text-slate-700">
+                                Regreso aprox.: {d.return_date}
+                                {d.return_time ? ` · ${d.return_time}` : ''}
+                              </p>
+                            )}
                             <p className="text-[11px] text-slate-500">
                               {d.departure_place || 'Lugar de salida por definir'}
                             </p>
@@ -4971,7 +5771,7 @@ export default function AgencyPanel({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setViewingTourId(null)}
+                  onClick={closeViewingTour}
                   className="rounded-lg border border-slate-300 px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                 >
                   Cerrar
@@ -4985,7 +5785,7 @@ export default function AgencyPanel({
       {/* Modal de información completa desde Tabla para Excel */}
       {excelDetailRes && (
         <div
-          onClick={() => setExcelDetailId(null)}
+          onClick={closeExcelDetail}
           style={{
             position: 'fixed',
             inset: 0,
@@ -5030,7 +5830,7 @@ export default function AgencyPanel({
               </div>
               <button
                 type="button"
-                onClick={() => setExcelDetailId(null)}
+                onClick={closeExcelDetail}
                 className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
               >
                 Cerrar
@@ -5043,7 +5843,6 @@ export default function AgencyPanel({
                 { key: 'tour', label: 'Tour', display: excelDetailRes.tourTitle, copy: excelDetailRes.tourTitle },
                 { key: 'date', label: 'Fecha de salida', display: excelDetailRes.departureDate || '—', copy: excelDetailRes.departureDate || '' },
                 { key: 'holder', label: 'Titular', display: excelDetailRes.holder_name || '—', copy: excelDetailRes.holder_name || '' },
-                { key: 'curp', label: 'CURP', display: excelDetailRes.curp || '—', copy: excelDetailRes.curp || '' },
                 { key: 'phone', label: 'Teléfono / WhatsApp', display: excelDetailRes.phone || '—', copy: excelDetailRes.phone || '' },
                 { key: 'email', label: 'Correo', display: excelDetailRes.email || '—', copy: excelDetailRes.email || '' },
                 { key: 'emergency', label: 'Contacto de emergencia', display: excelDetailRes.emergency_contact || '—', copy: excelDetailRes.emergency_contact || '' },
@@ -5210,11 +6009,10 @@ export default function AgencyPanel({
                         <button
                           type="button"
                           onClick={() => {
-                            setPreviewModal({
+                            openPreviewModal({
                               url: pay.receipt_url,
                               title: `Comprobante (${pay.payment_type || 'abono'}) · ${excelDetailRes.folio}`,
                             });
-                            setPreviewZoom(1);
                           }}
                           className="rounded-lg border border-slate-300 px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
                         >
@@ -5236,15 +6034,22 @@ export default function AgencyPanel({
 
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3">
               <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={downloadingContractId === excelDetailRes.id}
+                  onClick={() => handleDownloadContractPdf(excelDetailRes)}
+                  className="rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 disabled:opacity-50"
+                >
+                  {downloadingContractId === excelDetailRes.id ? 'Generando PDF...' : 'Contrato PDF'}
+                </button>
                 {excelDetailRes.signature_url && (
                   <button
                     type="button"
                     onClick={() => {
-                      setPreviewModal({
+                      openPreviewModal({
                         url: excelDetailRes.signature_url,
                         title: `Firma · ${excelDetailRes.folio}`,
                       });
-                      setPreviewZoom(1);
                     }}
                     className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                   >
@@ -5255,14 +6060,24 @@ export default function AgencyPanel({
                   type="button"
                   onClick={() => {
                     const targetId = excelDetailRes.id;
-                    setExcelDetailId(null);
                     setSearchQuery('');
                     setTourFilter('ALL');
                     setStatusFilter('ALL');
                     setSelectedReservationId(targetId);
                     setActiveTab('all');
                     if (isMobile) {
+                      setExcelDetailId(null);
+                      const replaced = navHistory?.replaceTop(
+                        'agency:excelDetail',
+                        'agency:mobileDetail',
+                        () => setMobileDetailOpen(false)
+                      );
+                      if (!replaced) {
+                        navHistory?.push('agency:mobileDetail', () => setMobileDetailOpen(false));
+                      }
                       setMobileDetailOpen(true);
+                    } else {
+                      closeExcelDetail();
                     }
                   }}
                   className="rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-700"
@@ -5272,7 +6087,7 @@ export default function AgencyPanel({
               </div>
               <button
                 type="button"
-                onClick={() => setExcelDetailId(null)}
+                onClick={closeExcelDetail}
                 className="rounded-lg border border-slate-300 px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
               >
                 Cerrar
@@ -5285,7 +6100,7 @@ export default function AgencyPanel({
       {/* Visor de comprobante (imagen o PDF) y firma */}
       {previewModal.url && (
         <div
-          onClick={() => setPreviewModal({ url: '', title: '' })}
+          onClick={closePreviewModal}
           style={{
             position: 'fixed',
             inset: 0,
@@ -5336,7 +6151,7 @@ export default function AgencyPanel({
                 </a>
                 <button
                   type="button"
-                  onClick={() => setPreviewModal({ url: '', title: '' })}
+                  onClick={closePreviewModal}
                   className="rounded-lg bg-slate-900 px-3 py-1 text-xs font-semibold text-white"
                 >
                   Cerrar
