@@ -85,6 +85,7 @@ export function getTourDisplayPrices(tour) {
   const packages = normalizeTourPackages(tour);
   if (packages.length === 0) {
     return {
+      primaryNormalPrice: 0,
       minNormalPrice: 0,
       maxNormalPrice: 0,
       minClientPrice: 0,
@@ -95,6 +96,7 @@ export function getTourDisplayPrices(tour) {
   const normals = packages.map((p) => p.normal_price);
   const clients = packages.map((p) => p.client_price);
   return {
+    primaryNormalPrice: packages[0]?.normal_price ?? Math.min(...normals),
     minNormalPrice: Math.min(...normals),
     maxNormalPrice: Math.max(...normals),
     minClientPrice: Math.min(...clients),
@@ -127,10 +129,8 @@ export function getSingleAdultLodgingPolicy({
   const adultCount = Math.max(0, Math.floor(Number(adults) || 0));
   const peopleCount = Math.max(0, Math.floor(Number(totalPeople) || 0));
 
-  if (adultCount === 1 && peopleCount === 1) {
-    return 'solo_shared_only';
-  }
-  if (adultCount === 1 && peopleCount === 2) {
+  // 1 adulto solo o 1 adulto con niños menores (hasta 4 personas en 1 habitación) -> elige compartida o privada
+  if (adultCount === 1 && peopleCount >= 1 && peopleCount <= 4) {
     return 'shared_or_private';
   }
   return null;
@@ -152,6 +152,7 @@ export function calculateExtraLodging({
       coveredFullRooms: 0,
       extraLodgingShares: 0,
       extraFullRooms: 0,
+      extraRoomsCount: 0,
       extraLodgingAmount: 0,
       label: '',
     };
@@ -166,21 +167,7 @@ export function calculateExtraLodging({
     totalPeople: peopleCount,
   });
 
-  // Caso 1: 1 adulto solo -> únicamente aviso de habitación compartida (sin cargo extra)
-  if (singleAdultPolicy === 'solo_shared_only') {
-    return {
-      singleAdultPolicy,
-      roomsCount: 1,
-      requiredAdultShares: 1,
-      coveredFullRooms: 0,
-      extraLodgingShares: 0,
-      extraFullRooms: 0,
-      extraLodgingAmount: 0,
-      label: '',
-    };
-  }
-
-  // Caso 2: 1 adulto + 1 menor (en piernas o <10) -> elige compartida ($0) o privada (+1 × hospedaje)
+  // 1 adulto solo o 1 adulto con menores (hasta 4 personas) -> elige compartida ($0) o privada (+1 costo de hospedaje)
   if (singleAdultPolicy === 'shared_or_private') {
     const wantsPrivate = singleAdultRoomMode === 'private';
     const extraShares = wantsPrivate ? 1 : 0;
@@ -192,10 +179,9 @@ export function calculateExtraLodging({
       coveredFullRooms: 0,
       extraLodgingShares: extraShares,
       extraFullRooms: extraShares / 2,
+      extraRoomsCount: wantsPrivate ? 1 : 0,
       extraLodgingAmount: extraAmount,
-      label: wantsPrivate
-        ? `Diferencia para habitación privada (1 × ${formatMXN(unitCost)})`
-        : '',
+      label: wantsPrivate ? 'Habitación privada exclusiva' : '',
     };
   }
 
@@ -204,19 +190,13 @@ export function calculateExtraLodging({
   const coveredFullRooms = Math.floor(adultCount / 2);
   const extraLodgingShares = Math.max(0, requiredAdultShares - adultCount);
   const extraFullRooms = extraLodgingShares / 2;
+  const extraRoomsCount = extraLodgingShares > 0 ? Math.max(1, rooms - coveredFullRooms) : 0;
   const extraLodgingAmount = extraLodgingShares * unitCost;
 
-  let label = '';
-  if (extraLodgingShares > 0) {
-    if (extraLodgingShares % 2 === 0) {
-      const fullCount = extraLodgingShares / 2;
-      label = `${fullCount} habitación${fullCount === 1 ? '' : 'es'} extra (${extraLodgingShares} × ${formatMXN(unitCost)})`;
-    } else if (extraLodgingShares === 1) {
-      label = `Diferencia de hospedaje para habitación privada (1 × ${formatMXN(unitCost)})`;
-    } else {
-      label = `Hospedaje extra (${extraLodgingShares} personas × ${formatMXN(unitCost)})`;
-    }
-  }
+  const label =
+    extraRoomsCount > 0
+      ? `${extraRoomsCount} habitación${extraRoomsCount === 1 ? '' : 'es'} extra`
+      : '';
 
   return {
     singleAdultPolicy: null,
@@ -225,6 +205,7 @@ export function calculateExtraLodging({
     coveredFullRooms,
     extraLodgingShares,
     extraFullRooms,
+    extraRoomsCount,
     extraLodgingAmount,
     label,
   };
@@ -264,6 +245,8 @@ export function calculateMultiPackagePricing({
   let lodgingChildren = 0;
   let adultsSubtotal = 0;
   let childrenSubtotal = 0;
+  let regularAdultsSubtotal = 0;
+  let regularChildrenSubtotal = 0;
   let totalAmount = 0;
   let minDepositTotal = 0;
 
@@ -282,9 +265,18 @@ export function calculateMultiPackagePricing({
       lodgingCostPerPerson,
     });
 
+    const effectiveAdultUnitPrice = Math.max(0, adultUnitPrice - promoDiscountPerSeat);
+    const effectiveChildUnitPrice = Math.max(0, childUnitPrice - promoDiscountPerSeat);
+
+    const pkgRegularAdultsSubtotal = pkgAdults * pkg.normal_price;
+    const pkgRegularChildrenSubtotal = pkgChildren * childUnitPrice;
+    const pkgRegularSubtotal = pkgRegularAdultsSubtotal + pkgRegularChildrenSubtotal;
+
     const pkgAdultsSubtotal = pkgAdults * adultUnitPrice;
     const pkgChildrenSubtotal = pkgChildren * childUnitPrice;
     const pkgSubtotal = pkgAdultsSubtotal + pkgChildrenSubtotal;
+    const pkgEffectiveSubtotal =
+      pkgAdults * effectiveAdultUnitPrice + pkgChildren * effectiveChildUnitPrice;
     const pkgDeposit = pkgSeats * pkg.min_deposit_per_seat;
 
     adults += pkgAdults;
@@ -293,6 +285,8 @@ export function calculateMultiPackagePricing({
       lodgingAdults += pkgAdults;
       lodgingChildren += pkgChildren;
     }
+    regularAdultsSubtotal += pkgRegularAdultsSubtotal;
+    regularChildrenSubtotal += pkgRegularChildrenSubtotal;
     adultsSubtotal += pkgAdultsSubtotal;
     childrenSubtotal += pkgChildrenSubtotal;
     totalAmount += pkgSubtotal;
@@ -308,11 +302,21 @@ export function calculateMultiPackagePricing({
       adults: pkgAdults,
       children: pkgChildren,
       seats: pkgSeats,
+      regular_adult_unit_price: pkg.normal_price,
+      regular_child_unit_price: childUnitPrice,
       adult_unit_price: adultUnitPrice,
       child_unit_price: childUnitPrice,
+      effective_adult_unit_price: effectiveAdultUnitPrice,
+      effective_child_unit_price: effectiveChildUnitPrice,
+      has_adult_discount: pkg.normal_price - effectiveAdultUnitPrice > 0.005,
+      has_child_discount: childUnitPrice - effectiveChildUnitPrice > 0.005,
+      regular_adults_subtotal: pkgRegularAdultsSubtotal,
+      regular_children_subtotal: pkgRegularChildrenSubtotal,
+      regular_subtotal: pkgRegularSubtotal,
       adults_subtotal: pkgAdultsSubtotal,
       children_subtotal: pkgChildrenSubtotal,
       subtotal: pkgSubtotal,
+      effective_subtotal: pkgEffectiveSubtotal,
       deposit_subtotal: pkgDeposit,
     };
   });
@@ -330,7 +334,7 @@ export function calculateMultiPackagePricing({
   const effectiveRoomsCount = hasActiveLodging
     ? roomsCount !== null && roomsCount !== undefined
       ? Math.max(0, Math.floor(Number(roomsCount) || 0))
-      : lodgingTotalPeople >= 2
+      : lodgingTotalPeople >= 1
       ? Math.ceil(lodgingTotalPeople / 4)
       : 0
     : 0;
@@ -344,11 +348,15 @@ export function calculateMultiPackagePricing({
     singleAdultRoomMode,
   });
 
+  const regularSeatsSubtotal = regularAdultsSubtotal + regularChildrenSubtotal;
   const seatsSubtotal = totalAmount;
+  const clientPriceSavings = Math.max(0, regularSeatsSubtotal - seatsSubtotal);
   const promoDiscountTotal =
     promoDiscountPerSeat > 0 && totalSeats > 0
       ? Math.min(seatsSubtotal, totalSeats * promoDiscountPerSeat)
       : 0;
+  const totalPromoSavings = clientPriceSavings + promoDiscountTotal;
+  const totalBeforePromo = regularSeatsSubtotal + extraLodging.extraLodgingAmount;
   const grandTotal =
     Math.max(0, seatsSubtotal - promoDiscountTotal) + extraLodging.extraLodgingAmount;
   const effectiveMinDeposit =
@@ -370,6 +378,10 @@ export function calculateMultiPackagePricing({
     appliesClientPrice,
     promoDiscountPerSeat,
     promoDiscountTotal,
+    clientPriceSavings,
+    totalPromoSavings,
+    regularSeatsSubtotal,
+    totalBeforePromo,
     adults,
     children,
     infants,
@@ -386,6 +398,7 @@ export function calculateMultiPackagePricing({
     requiredAdultShares: extraLodging.requiredAdultShares,
     extraLodgingShares: extraLodging.extraLodgingShares,
     extraFullRooms: extraLodging.extraFullRooms,
+    extraRoomsCount: extraLodging.extraRoomsCount || 0,
     extraLodgingAmount: extraLodging.extraLodgingAmount,
     extraLodgingLabel: extraLodging.label,
     normalPrice: primaryPkg?.normal_price ?? 0,
@@ -480,50 +493,119 @@ export function getDateCapacityInfo(dateObj, reservations = []) {
   };
 }
 
-// Acomodo de habitaciones privadas (mínimo 2 personas, máximo 4 personas incluyendo niños en piernas)
+// Determina si un tour tiene al menos una fecha activa con cupo disponible para mostrarse en el catálogo público
+export function isTourAvailableForCatalog(tour, tourDates = [], reservations = []) {
+  if (!tour || tour.is_active === false) return false;
+  const activeDates = (Array.isArray(tourDates) ? tourDates : []).filter(
+    (d) => String(d.tour_id) === String(tour.id) && d.is_active !== false
+  );
+  if (activeDates.length === 0) return true;
+  return activeDates.some((d) => !getDateCapacityInfo(d, reservations).isSoldOut);
+}
+
+// Acomodo de habitaciones (1 a 4 personas por habitación, máximo 4 incluyendo niños)
 export function getRoomTypeLabel(occupancy) {
   const n = Number(occupancy) || 0;
+  if (n === 1) return 'Sencilla (1 persona)';
   if (n === 2) return 'Doble (2 personas)';
   if (n === 3) return 'Triple (3 personas)';
   if (n === 4) return 'Cuádruple (4 personas)';
   return `${n} persona(s)`;
 }
 
+export function rebalanceRoomsForCount(prevRooms = [], nextRoomCount = 1, totalPeople = 0) {
+  const total = Math.max(0, Math.floor(Number(totalPeople) || 0));
+  if (total < 1) return [];
+  const minRooms = Math.ceil(total / 4);
+  const maxRooms = total;
+  const count = Math.min(maxRooms, Math.max(minRooms, Math.floor(Number(nextRoomCount) || minRooms)));
+
+  const base = Math.floor(total / count);
+  const remainder = total % count;
+  return Array.from({ length: count }, (_, i) => ({
+    room_number: i + 1,
+    occupancy: base + (i < remainder ? 1 : 0),
+    notes: String(prevRooms[i]?.notes || ''),
+  }));
+}
+
 export function buildDefaultRoomArrangement(totalPeople) {
   const total = Math.max(0, Math.floor(Number(totalPeople) || 0));
-  if (total < 2) return [];
+  if (total < 1) return [];
+  return rebalanceRoomsForCount([], Math.ceil(total / 4), total);
+}
 
-  const roomCount = Math.ceil(total / 4);
-  const base = Math.floor(total / roomCount);
-  const remainder = total % roomCount;
-
-  const rooms = [];
-  for (let i = 0; i < roomCount; i += 1) {
-    const occupancy = base + (i < remainder ? 1 : 0);
-    rooms.push({
-      room_number: i + 1,
-      occupancy,
-      notes: '',
-    });
+export function canAdjustRoomOccupancy(rooms = [], targetIdx = 0, delta = 0) {
+  if (!Array.isArray(rooms) || rooms.length < 2) return false;
+  if (targetIdx < 0 || targetIdx >= rooms.length) return false;
+  const current = Number(rooms[targetIdx]?.occupancy) || 1;
+  if (delta > 0) {
+    if (current >= 4) return false;
+    return rooms.some((r, idx) => idx !== targetIdx && (Number(r?.occupancy) || 1) > 1);
   }
-  return rooms;
+  if (delta < 0) {
+    if (current <= 1) return false;
+    return rooms.some((r, idx) => idx !== targetIdx && (Number(r?.occupancy) || 1) < 4);
+  }
+  return false;
+}
+
+export function adjustRoomOccupancyAuto(rooms = [], targetIdx = 0, delta = 0) {
+  if (!canAdjustRoomOccupancy(rooms, targetIdx, delta)) return rooms;
+  const next = rooms.map((r, idx) => ({
+    ...r,
+    room_number: idx + 1,
+    occupancy: Number(r?.occupancy) || 1,
+  }));
+
+  if (delta > 0) {
+    // Tomar 1 persona de la habitación hermana con más ocupantes (manteniendo mínimo 1)
+    let donorIdx = -1;
+    let bestOcc = 1;
+    for (let i = 0; i < next.length; i += 1) {
+      if (i === targetIdx) continue;
+      if (next[i].occupancy > bestOcc || (next[i].occupancy === bestOcc && bestOcc > 1 && donorIdx === -1)) {
+        bestOcc = next[i].occupancy;
+        donorIdx = i;
+      }
+    }
+    if (donorIdx === -1) return rooms;
+    next[targetIdx].occupancy += 1;
+    next[donorIdx].occupancy -= 1;
+    return next;
+  }
+
+  // delta < 0: pasar 1 persona a la habitación hermana con menos ocupantes (manteniendo máximo 4)
+  let receiverIdx = -1;
+  let lowestOcc = 4;
+  for (let i = 0; i < next.length; i += 1) {
+    if (i === targetIdx) continue;
+    if (next[i].occupancy < lowestOcc || (next[i].occupancy === lowestOcc && lowestOcc < 4 && receiverIdx === -1)) {
+      lowestOcc = next[i].occupancy;
+      receiverIdx = i;
+    }
+  }
+  if (receiverIdx === -1) return rooms;
+  next[targetIdx].occupancy -= 1;
+  next[receiverIdx].occupancy += 1;
+  return next;
 }
 
 export function validateRoomArrangement(rooms = [], totalPeople = 0, adults = null) {
   const total = Math.max(0, Math.floor(Number(totalPeople) || 0));
   const adultCount = adults === null || adults === undefined ? null : Math.max(0, Math.floor(Number(adults) || 0));
 
-  if (adultCount === 1 && total === 1) {
+  if (adultCount === 0 && total >= 1) {
     return {
-      valid: true,
-      assignedPeople: 1,
+      valid: false,
+      assignedPeople: 0,
       minRooms: 1,
       maxRooms: 1,
-      error: '',
+      error: 'Un menor no puede reservar hospedaje sin al menos 1 adulto acompañante.',
     };
   }
 
-  if (adultCount === 1 && total === 2) {
+  if (adultCount === 1 && total >= 1 && total <= 4) {
     return {
       valid: true,
       assignedPeople: total,
@@ -533,21 +615,18 @@ export function validateRoomArrangement(rooms = [], totalPeople = 0, adults = nu
     };
   }
 
-  if (total < 2) {
+  if (total < 1) {
     return {
       valid: false,
       assignedPeople: 0,
       minRooms: 1,
       maxRooms: 1,
-      error:
-        adultCount === 0 && total === 1
-          ? 'Un menor no puede reservar hospedaje sin al menos 1 adulto acompañante.'
-          : 'Selecciona al menos 1 asiento de adulto para continuar.',
+      error: 'Selecciona al menos 1 asiento de adulto para continuar.',
     };
   }
 
   const minRooms = Math.ceil(total / 4);
-  const maxRooms = Math.floor(total / 2);
+  const maxRooms = total;
 
   if (!Array.isArray(rooms) || rooms.length === 0) {
     return {
@@ -562,13 +641,13 @@ export function validateRoomArrangement(rooms = [], totalPeople = 0, adults = nu
   let assignedPeople = 0;
   for (let i = 0; i < rooms.length; i += 1) {
     const occ = Number(rooms[i]?.occupancy) || 0;
-    if (occ < 2 || occ > 4) {
+    if (occ < 1 || occ > 4) {
       return {
         valid: false,
         assignedPeople,
         minRooms,
         maxRooms,
-        error: `La Habitación ${i + 1} debe tener mínimo 2 y máximo 4 personas (incluyendo niños en piernas).`,
+        error: `La Habitación ${i + 1} debe tener entre 1 y 4 personas (incluyendo niños).`,
       };
     }
     assignedPeople += occ;
@@ -580,7 +659,7 @@ export function validateRoomArrangement(rooms = [], totalPeople = 0, adults = nu
       assignedPeople,
       minRooms,
       maxRooms,
-      error: `Hay ${assignedPeople} persona(s) acomodada(s), pero en total viajan ${total} persona(s) (contando niños en piernas). Ajusta las habitaciones hasta completar ${total}.`,
+      error: `Hay ${assignedPeople} persona(s) acomodada(s), pero en total viajan ${total} persona(s).`,
     };
   }
 
@@ -597,7 +676,8 @@ export function formatRoomArrangementSummary(rooms = [], extraLodgingAmount = 0,
   if (!Array.isArray(rooms) || rooms.length === 0) return '';
   const parts = rooms.map((r, idx) => {
     const occ = Number(r?.occupancy) || 0;
-    const shortType = occ === 2 ? 'Doble' : occ === 3 ? 'Triple' : occ === 4 ? 'Cuádruple' : `${occ} pers.`;
+    const shortType =
+      occ === 1 ? 'Sencilla' : occ === 2 ? 'Doble' : occ === 3 ? 'Triple' : occ === 4 ? 'Cuádruple' : `${occ} pers.`;
     const note = String(r?.notes || '').trim();
     return `Hab. ${idx + 1}: ${shortType} (${occ} pers.)${note ? ` [${note}]` : ''}`;
   });
