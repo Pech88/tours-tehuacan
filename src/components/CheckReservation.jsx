@@ -1,8 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { supabase, BRAND_INFO, getBankAccountById } from '../lib/supabase';
 import {
   calculateReservationPricing,
   formatMXN,
+  tourOffers3MSI,
+  getReservationPaymentMethod,
+  formatPaymentMethodLabel,
   formatPackageSelectionsSummary,
   formatRoomArrangementSummary,
 } from '../lib/pricing';
@@ -69,6 +73,120 @@ function isPastDate(dateStr) {
   return String(dateStr).slice(0, 10) < todayStr;
 }
 
+function cleanSpaces(str) {
+  return String(str || '').replace(/\s+/g, ' ').trim();
+}
+
+function joinFullName(firstName, lastName) {
+  return cleanSpaces(`${cleanSpaces(firstName)} ${cleanSpaces(lastName)}`);
+}
+
+function splitFullName(rawName) {
+  const cleaned = cleanSpaces(rawName);
+  if (!cleaned) return { firstName: '', lastName: '' };
+  const parts = cleaned.split(' ');
+  if (parts.length === 1) return { firstName: parts[0], lastName: '' };
+  if (parts.length === 2) return { firstName: parts[0], lastName: parts[1] };
+  return {
+    firstName: parts.slice(0, parts.length - 2).join(' '),
+    lastName: parts.slice(parts.length - 2).join(' '),
+  };
+}
+
+function splitAttendeeTag(rawStr) {
+  const cleaned = cleanSpaces(rawStr);
+  const match = cleaned.match(/^(.*?)\s*(\([^()]+\))$/);
+  if (match && match[1].trim()) {
+    return { baseName: match[1].trim(), tag: match[2].trim() };
+  }
+  return { baseName: cleaned, tag: '' };
+}
+
+function parseAttendeeForEdit(rawStr) {
+  const { baseName, tag } = splitAttendeeTag(rawStr);
+  const { firstName, lastName } = splitFullName(baseName);
+  return { firstName, lastName, tag };
+}
+
+function composeAttendeeFromEdit(item) {
+  const full = joinFullName(item?.firstName, item?.lastName);
+  const tag = cleanSpaces(item?.tag);
+  if (!full) return '';
+  return tag ? `${full} ${tag}` : full;
+}
+
+function normalizePhone10(raw) {
+  let digits = String(raw || '').replace(/\D/g, '');
+  if (digits.length === 13 && digits.startsWith('521')) {
+    digits = digits.slice(3);
+  } else if (digits.length === 12 && digits.startsWith('52')) {
+    digits = digits.slice(2);
+  }
+  return digits.slice(0, 10);
+}
+
+function splitEmergencyContact(raw) {
+  const cleaned = cleanSpaces(raw);
+  if (!cleaned) return { name: '', phone: '' };
+  const digits = cleaned.replace(/\D/g, '');
+  const phone10 = digits.length >= 10 ? normalizePhone10(digits.slice(-12)) : '';
+  const nameOnly = cleaned
+    .replace(/[+()\d\s-]{10,}/g, ' ')
+    .replace(/[\s·-]+$/g, '')
+    .replace(/^[\s·-]+/g, '')
+    .trim();
+  return { name: nameOnly, phone: phone10 };
+}
+
+function formatEmergencyContact(name, phone) {
+  const cleanName = cleanSpaces(name);
+  const cleanPhone = normalizePhone10(phone);
+  if (cleanName && cleanPhone) return `${cleanName} - ${cleanPhone}`;
+  return cleanName || cleanPhone || '';
+}
+
+const EMAIL_TYPO_DOMAINS = {
+  'gmial.com': 'gmail.com',
+  'gamil.com': 'gmail.com',
+  'gmal.com': 'gmail.com',
+  'gnail.com': 'gmail.com',
+  'gimail.com': 'gmail.com',
+  'gmail.con': 'gmail.com',
+  'gmail.cm': 'gmail.com',
+  'gmail.co': 'gmail.com',
+  'gmail.om': 'gmail.com',
+  'hotmial.com': 'hotmail.com',
+  'hotmal.com': 'hotmail.com',
+  'hotmai.com': 'hotmail.com',
+  'hotamil.com': 'hotmail.com',
+  'hotmail.con': 'hotmail.com',
+  'hotmail.cm': 'hotmail.com',
+  'outlok.com': 'outlook.com',
+  'outloo.com': 'outlook.com',
+  'outlook.con': 'outlook.com',
+  'yaho.com': 'yahoo.com',
+  'yahoo.con': 'yahoo.com',
+  'icloud.con': 'icloud.com',
+  'live.con': 'live.com',
+};
+
+function detectEmailTypo(emailStr) {
+  const clean = String(emailStr || '').trim().toLowerCase();
+  const atIdx = clean.lastIndexOf('@');
+  if (atIdx <= 0) return null;
+  const local = clean.slice(0, atIdx);
+  const domain = clean.slice(atIdx + 1);
+  if (EMAIL_TYPO_DOMAINS[domain]) {
+    return `${local}@${EMAIL_TYPO_DOMAINS[domain]}`;
+  }
+  return null;
+}
+
+function isValidEmailBasic(emailStr) {
+  const clean = String(emailStr || '').trim();
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(clean);
+}
+
 export default function CheckReservation({
   initialQuery = '',
   initialMode = 'consult', // 'consult' | 'abono'
@@ -84,12 +202,21 @@ export default function CheckReservation({
   const autoSearchedRef = useRef('');
   const [savedDraft] = useState(() => readCheckDraft());
   const cleanInitialProp = String(initialQuery || '').trim().toUpperCase();
-  const effectiveInitialFolio = cleanInitialProp || String(savedDraft?.folio || '').trim().toUpperCase();
+  const draftMatchesMode = Boolean(
+    savedDraft &&
+      (savedDraft.entryMode
+        ? savedDraft.entryMode === initialMode
+        : initialMode !== 'abono' || savedDraft.activeSubView === 'abono')
+  );
   const draftMatchesInitial = Boolean(
     savedDraft &&
       savedDraft.folio &&
+      draftMatchesMode &&
       (!cleanInitialProp || String(savedDraft.folio).toUpperCase() === cleanInitialProp)
   );
+  const effectiveInitialFolio =
+    cleanInitialProp ||
+    (draftMatchesInitial ? String(savedDraft?.folio || '').trim().toUpperCase() : '');
 
   const [step, setStep] = useState(1); // 1: Ingresar folio · 2: Panel de la reservación
   const [activeSubView, setActiveSubView] = useState(() => {
@@ -113,21 +240,25 @@ export default function CheckReservation({
   const [loadingSearch, setLoadingSearch] = useState(false);
   const [searchError, setSearchError] = useState('');
 
-  // Campos editables permitidos (sin CURP)
+  // Campos editables permitidos (sin CURP, con etiquetas protegidas y campos separados)
   const [editEmail, setEditEmail] = useState('');
-  const [editEmergencyContact, setEditEmergencyContact] = useState('');
-  const [editAttendeeNames, setEditAttendeeNames] = useState([]);
+  const [editEmergencyName, setEditEmergencyName] = useState('');
+  const [editEmergencyPhone, setEditEmergencyPhone] = useState('');
+  const [editAttendeeItems, setEditAttendeeItems] = useState([]);
   const [editDirty, setEditDirty] = useState(false);
   const [savingChanges, setSavingChanges] = useState(false);
   const [saveMessage, setSaveMessage] = useState('');
+  const [saveError, setSaveError] = useState('');
 
   // Envío de nuevo abono
   const [abonoAmount, setAbonoAmount] = useState(() =>
     draftMatchesInitial ? String(savedDraft.abonoAmount || '') : ''
   );
   const [abonoFile, setAbonoFile] = useState(null);
+  const [abonoFileInputKey, setAbonoFileInputKey] = useState(0);
   const [uploadingAbono, setUploadingAbono] = useState(false);
   const [abonoSuccess, setAbonoSuccess] = useState(null);
+  const [abonoConfirmModalOpen, setAbonoConfirmModalOpen] = useState(false);
   const [abonoError, setAbonoError] = useState('');
   const [copiedField, setCopiedField] = useState('');
 
@@ -291,24 +422,58 @@ export default function CheckReservation({
     while (baseNames.length < seatsCount) baseNames.push('');
     const slicedNames = baseNames.slice(0, targetLen);
 
+    const parsedDefaultItems = slicedNames.map((n) => parseAttendeeForEdit(n));
+    const parsedDefaultEmergency = splitEmergencyContact(res.emergency_contact || '');
+
     if (sameDraft && existingDraft.editDirty) {
-      setEditEmail(existingDraft.editEmail ?? res.email ?? '');
-      setEditEmergencyContact(existingDraft.editEmergencyContact ?? res.emergency_contact ?? '');
-      setEditAttendeeNames(
+      setEditEmail(String(existingDraft.editEmail ?? res.email ?? '').replace(/\s+/g, ''));
+      if (
+        existingDraft.editEmergencyName !== undefined ||
+        existingDraft.editEmergencyPhone !== undefined
+      ) {
+        setEditEmergencyName(existingDraft.editEmergencyName || '');
+        setEditEmergencyPhone(normalizePhone10(existingDraft.editEmergencyPhone || ''));
+      } else {
+        const legacyEm = splitEmergencyContact(existingDraft.editEmergencyContact ?? res.emergency_contact ?? '');
+        setEditEmergencyName(legacyEm.name);
+        setEditEmergencyPhone(legacyEm.phone);
+      }
+
+      if (
+        Array.isArray(existingDraft.editAttendeeItems) &&
+        existingDraft.editAttendeeItems.length === parsedDefaultItems.length
+      ) {
+        setEditAttendeeItems(
+          existingDraft.editAttendeeItems.map((it, idx) => ({
+            firstName: String(it?.firstName || ''),
+            lastName: String(it?.lastName || ''),
+            tag: parsedDefaultItems[idx]?.tag || String(it?.tag || ''),
+          }))
+        );
+      } else if (
         Array.isArray(existingDraft.editAttendeeNames) &&
-          existingDraft.editAttendeeNames.length === seatsCount
-          ? existingDraft.editAttendeeNames
-          : slicedNames
-      );
+        existingDraft.editAttendeeNames.length === parsedDefaultItems.length
+      ) {
+        setEditAttendeeItems(
+          existingDraft.editAttendeeNames.map((n, idx) => {
+            const p = parseAttendeeForEdit(n);
+            return { ...p, tag: parsedDefaultItems[idx]?.tag || p.tag };
+          })
+        );
+      } else {
+        setEditAttendeeItems(parsedDefaultItems);
+      }
       setEditDirty(true);
     } else {
-      setEditEmail(res.email || '');
-      setEditEmergencyContact(res.emergency_contact || '');
-      setEditAttendeeNames(slicedNames);
+      setEditEmail(String(res.email || '').replace(/\s+/g, ''));
+      setEditEmergencyName(parsedDefaultEmergency.name);
+      setEditEmergencyPhone(parsedDefaultEmergency.phone);
+      setEditAttendeeItems(parsedDefaultItems);
       setEditDirty(false);
     }
 
     setSaveMessage('');
+    setSaveError('');
     setAbonoSuccess(null);
     setAbonoError('');
     setAbonoAmount(sameDraft ? String(existingDraft.abonoAmount || '') : '');
@@ -366,14 +531,20 @@ export default function CheckReservation({
     }
   };
 
-  // Abrir automáticamente si llega con ?folio=... O si tenía una consulta/abono en progreso antes de recargar
+  // Abrir automáticamente si llega con ?folio=... O si tenía una consulta/abono en progreso del mismo modo antes de recargar
   useEffect(() => {
-    const target = String(initialQuery || savedDraft?.folio || '').trim().toUpperCase();
+    const target = String(
+      initialQuery || (draftMatchesInitial ? savedDraft?.folio : '') || ''
+    )
+      .trim()
+      .toUpperCase();
     if (target && autoSearchedRef.current !== target) {
       autoSearchedRef.current = target;
       setFolioInput(target);
       const shouldPreserve = Boolean(
-        savedDraft && String(savedDraft.folio || '').toUpperCase() === target
+        draftMatchesInitial &&
+          savedDraft &&
+          String(savedDraft.folio || '').toUpperCase() === target
       );
       handleSearch(null, target, shouldPreserve);
     }
@@ -384,23 +555,27 @@ export default function CheckReservation({
     if (step !== 2 || !selectedReservation?.folio) return;
     writeCheckDraft({
       folio: selectedReservation.folio,
+      entryMode: initialMode,
       activeSubView,
       abonoAmount,
       editDirty,
       editEmail: editDirty ? editEmail : '',
-      editEmergencyContact: editDirty ? editEmergencyContact : '',
-      editAttendeeNames: editDirty ? editAttendeeNames : [],
+      editEmergencyName: editDirty ? editEmergencyName : '',
+      editEmergencyPhone: editDirty ? editEmergencyPhone : '',
+      editAttendeeItems: editDirty ? editAttendeeItems : [],
       savedAt: Date.now(),
     });
   }, [
     step,
     selectedReservation?.folio,
+    initialMode,
     activeSubView,
     abonoAmount,
     editDirty,
     editEmail,
-    editEmergencyContact,
-    editAttendeeNames,
+    editEmergencyName,
+    editEmergencyPhone,
+    editAttendeeItems,
   ]);
 
   const pricingSummary = useMemo(() => {
@@ -536,6 +711,44 @@ export default function CheckReservation({
     }
   };
 
+  // Generar miniatura de Historia 9:16 automáticamente en segundo plano justo después del Pase de Abordar
+  useEffect(() => {
+    if (!selectedReservation || step !== 2 || loadingPass) return undefined;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setGeneratingStory(true);
+      try {
+        const url = await generateStoryShareDataUrl({
+          tourImageUrl: linkedTourImageUrl,
+          templateUrl: ticketTemplateUrl,
+          tourTitle: selectedReservation.tour_title || linkedTour?.title || 'Nuestro viaje',
+          departureDate: departureDateVal,
+          transportType:
+            selectedReservation.transport_type || linkedTour?.transport_type || 'Autobús',
+        });
+        if (!cancelled) setStoryShareUrl(url);
+      } catch {
+        if (!cancelled) setStoryShareUrl('');
+      } finally {
+        if (!cancelled) setGeneratingStory(false);
+      }
+    }, 100);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    selectedReservation?.id,
+    step,
+    loadingPass,
+    linkedTourImageUrl,
+    ticketTemplateUrl,
+    linkedTour?.title,
+    linkedTour?.transport_type,
+    departureDateVal,
+  ]);
+
   const handleShareStoryNative = async () => {
     if (!storyShareUrl) return;
     await shareImageReliable(storyShareUrl, {
@@ -563,23 +776,54 @@ export default function CheckReservation({
   const handleSaveAllowedEdits = async (e) => {
     e.preventDefault();
     if (!selectedReservation) return;
-    setSavingChanges(true);
     setSaveMessage('');
+    setSaveError('');
 
+    const cleanEmail = String(editEmail || '').replace(/\s+/g, '').trim();
+    if (!isValidEmailBasic(cleanEmail)) {
+      setSaveError('Ingresa un correo electrónico válido (ejemplo@correo.com).');
+      return;
+    }
+    const emailTypo = detectEmailTypo(cleanEmail);
+    if (emailTypo) {
+      setSaveError(`Revisa tu correo: parece que quisiste escribir "${emailTypo}".`);
+      return;
+    }
+
+    if (!cleanSpaces(editEmergencyName)) {
+      setSaveError('Escribe el nombre y parentesco de tu contacto de emergencia.');
+      return;
+    }
+    const cleanEmPhone = normalizePhone10(editEmergencyPhone);
+    if (cleanEmPhone.length !== 10) {
+      setSaveError('Ingresa el teléfono de emergencia a 10 dígitos exactos.');
+      return;
+    }
+    const holderPhone10 = normalizePhone10(selectedReservation.phone || '');
+    if (holderPhone10.length === 10 && cleanEmPhone === holderPhone10) {
+      setSaveError('El teléfono de emergencia debe ser distinto al WhatsApp del titular.');
+      return;
+    }
+
+    const missingAttendee = editAttendeeItems.some(
+      (item) => !cleanSpaces(item?.firstName) || !cleanSpaces(item?.lastName)
+    );
+    if (missingAttendee) {
+      setSaveError('Completa nombre(s) y apellidos de cada asistente antes de guardar.');
+      return;
+    }
+
+    setSavingChanges(true);
     try {
-      const cleanedNames = editAttendeeNames.map((n) => String(n || '').trim());
-      if (cleanedNames.some((n) => !n)) {
-        setSaveMessage('Completa todos los nombres de asistentes antes de guardar.');
-        setSavingChanges(false);
-        return;
-      }
+      const composedNames = editAttendeeItems.map((item) => composeAttendeeFromEdit(item));
+      const formattedEmergency = formatEmergencyContact(editEmergencyName, cleanEmPhone);
 
       const { data, error } = await supabase
         .from('reservations')
         .update({
-          email: editEmail.trim(),
-          emergency_contact: editEmergencyContact.trim(),
-          attendee_names: cleanedNames,
+          email: cleanEmail,
+          emergency_contact: formattedEmergency,
+          attendee_names: composedNames,
         })
         .eq('id', selectedReservation.id)
         .select()
@@ -588,6 +832,7 @@ export default function CheckReservation({
       if (error) throw error;
 
       setSelectedReservation(data);
+      setEditAttendeeItems(composedNames.map((n) => parseAttendeeForEdit(n)));
       setEditDirty(false);
       setSaveMessage('✓ Datos actualizados correctamente.');
 
@@ -595,7 +840,7 @@ export default function CheckReservation({
         await onDataUpdated();
       }
     } catch (err) {
-      setSaveMessage(err?.message || 'No se pudieron guardar los cambios.');
+      setSaveError(err?.message || 'No se pudieron guardar los cambios.');
     } finally {
       setSavingChanges(false);
     }
@@ -657,8 +902,11 @@ export default function CheckReservation({
         amount: amountNum,
         folio: selectedReservation.folio,
       });
+      setAbonoConfirmModalOpen(true);
       setAbonoAmount('');
       setAbonoFile(null);
+      setAbonoFileInputKey((k) => k + 1);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
 
       await loadPaymentsForReservation(selectedReservation.id);
       if (onDataUpdated) {
@@ -1094,52 +1342,66 @@ export default function CheckReservation({
                     Para WhatsApp / Instagram
                   </span>
                   <h3 className="mt-1 text-base font-extrabold text-slate-900">
-                    Comparte que te vas de viaje
+                    Tu imagen lista para Estados e Historias
                   </h3>
                   <p className="mt-0.5 text-xs text-slate-600">
-                    Crea una imagen vertical lista para tus Estados o Historias <strong>sin mostrar tus datos privados ni tu folio</strong>.
+                    Presume tu próximo viaje en tus Estados o Instagram con esta imagen vertical <strong>sin mostrar tu folio ni ningún dato privado</strong>.
                   </p>
                 </div>
               </div>
 
-              {!storyShareUrl ? (
-                <button
-                  type="button"
-                  disabled={generatingStory}
-                  onClick={handleGenerateStory}
-                  className="w-full rounded-xl bg-indigo-600 py-3 text-xs font-extrabold text-white shadow-sm transition hover:bg-indigo-700 disabled:opacity-60"
-                  style={{ cursor: 'pointer' }}
-                >
-                  {generatingStory
-                    ? 'Creando imagen para tu Historia...'
-                    : '✨ Crear imagen para mi Historia / Estado'}
-                </button>
-              ) : (
-                <div className="space-y-3">
-                  <div className="flex justify-center">
+              <div className="flex min-h-[240px] flex-col items-center justify-center rounded-2xl bg-white/80 p-3">
+                {generatingStory && !storyShareUrl ? (
+                  <p className="text-xs font-semibold text-indigo-700">
+                    Generando miniatura de tu Historia...
+                  </p>
+                ) : storyShareUrl ? (
+                  <button
+                    type="button"
+                    onClick={handleDownloadStoryImage}
+                    title="Toca la imagen para descargar tu Historia"
+                    className="group flex flex-col items-center focus:outline-none"
+                    style={{ cursor: 'pointer' }}
+                  >
                     <img
                       src={storyShareUrl}
                       alt="Historia compartible"
-                      className="tt-ticket-reveal max-h-80 w-auto rounded-2xl border border-slate-200 shadow-md"
+                      className="tt-ticket-reveal max-h-80 w-auto max-w-full rounded-2xl border border-slate-200 shadow-md transition group-hover:scale-[1.01]"
                     />
-                  </div>
-                  <div className="grid gap-2 sm:grid-cols-2">
-                    <button
-                      type="button"
-                      onClick={handleShareStoryNative}
-                      className="rounded-xl bg-indigo-600 py-2.5 text-xs font-extrabold text-white hover:bg-indigo-700"
-                    >
-                      Compartir / Guardar Historia
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleDownloadStoryImage}
-                      className="rounded-xl border border-indigo-200 bg-white py-2.5 text-center text-xs font-bold text-indigo-900 hover:bg-indigo-50"
-                      style={{ cursor: 'pointer' }}
-                    >
-                      Descargar imagen (PNG)
-                    </button>
-                  </div>
+                    <span className="mt-2 text-[11px] font-bold text-indigo-700">
+                      Toca la imagen para descargar tu Historia
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleGenerateStory}
+                    className="rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-extrabold text-white shadow-sm transition hover:bg-indigo-700"
+                    style={{ cursor: 'pointer' }}
+                  >
+                    ✨ Generar imagen para mi Historia / Estado
+                  </button>
+                )}
+              </div>
+
+              {storyShareUrl && (
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    onClick={handleShareStoryNative}
+                    className="rounded-xl bg-indigo-600 py-2.5 text-xs font-extrabold text-white hover:bg-indigo-700"
+                    style={{ cursor: 'pointer' }}
+                  >
+                    Compartir / Guardar Historia
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDownloadStoryImage}
+                    className="rounded-xl border border-indigo-200 bg-white py-2.5 text-center text-xs font-bold text-indigo-900 hover:bg-indigo-50"
+                    style={{ cursor: 'pointer' }}
+                  >
+                    Descargar imagen (PNG)
+                  </button>
                 </div>
               )}
             </div>
@@ -1178,6 +1440,13 @@ export default function CheckReservation({
                   {Array.isArray(selectedReservation.attendee_names)
                     ? selectedReservation.attendee_names.join(', ')
                     : selectedReservation.attendee_names || selectedReservation.holder_name}
+                </p>
+                <p>
+                  <strong>Método de pago:</strong>{' '}
+                  {formatPaymentMethodLabel(
+                    getReservationPaymentMethod(selectedReservation),
+                    linkedTour ? tourOffers3MSI(linkedTour) : true
+                  )}
                 </p>
                 <p>
                   <strong>Punto de salida:</strong>{' '}
@@ -1222,11 +1491,56 @@ export default function CheckReservation({
               </p>
             </div>
 
+            {abonoSuccess && (
+              <div className="tt-step-enter space-y-3 rounded-2xl border-2 border-emerald-400 bg-emerald-50 p-4 text-xs text-emerald-950 shadow-sm">
+                <p className="text-sm font-black text-emerald-900">
+                  ✓ ¡Comprobante de abono recibido por {formatMXN(abonoSuccess.amount)}!
+                </p>
+                <p className="leading-relaxed">
+                  Tu comprobante quedó registrado para el folio <strong className="font-mono">{abonoSuccess.folio}</strong>. Nuestro equipo lo va a revisar y, en cuanto quede validado en cuenta, recibirás una <strong>notificación de confirmación por correo electrónico y/o WhatsApp</strong>.
+                </p>
+                <a
+                  href={buildWhatsAppConfirmationUrl({
+                    phone: BRAND_INFO.phone || '2381280864',
+                    message: `Hola ${BRAND_INFO.agencyName}, acabo de registrar un abono de ${formatMXN(abonoSuccess.amount)} para mi reservación ${abonoSuccess.folio} (${selectedReservation.tour_title}).\n\nEnlace de mi reservación:\n${directLink}`,
+                  })}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-block rounded-xl bg-emerald-600 px-4 py-2 text-xs font-extrabold text-white hover:bg-emerald-700"
+                >
+                  Avisar por WhatsApp que envié mi abono →
+                </a>
+              </div>
+            )}
+
+            {/* Si la reservación es con tarjeta, mostrar botón directo para solicitar link de pago */}
+            {getReservationPaymentMethod(selectedReservation) === 'card' && (
+              <div className="space-y-2.5 rounded-2xl border-2 border-indigo-200 bg-indigo-50/70 p-4 text-xs text-indigo-950">
+                <p className="font-extrabold text-indigo-950">
+                  💳 Tu reservación está registrada en modalidad Tarjeta
+                </p>
+                <p className="text-indigo-900">
+                  Si vas a abonar con tarjeta de crédito o débito, solicita tu enlace de pago por WhatsApp y después sube la captura de tu comprobante aquí abajo.
+                </p>
+                <a
+                  href={buildWhatsAppConfirmationUrl({
+                    phone: BRAND_INFO.phone || '2381280864',
+                    message: `Hola ${BRAND_INFO.agencyName}, solicito mi link de pago con tarjeta para abonar a mi reservación ${selectedReservation.folio} (${selectedReservation.tour_title}). Titular: ${selectedReservation.holder_name}. Saldo restante: ${formatMXN(remainingAmount)}.`,
+                  })}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-extrabold text-white shadow-sm hover:bg-indigo-700"
+                >
+                  Solicitar link de pago con tarjeta por WhatsApp →
+                </a>
+              </div>
+            )}
+
             {/* Cuenta bancaria activa con copiado a prueba de fallos */}
             {activeBankAccount && (
               <div className="space-y-2.5 rounded-2xl border border-slate-200 bg-slate-50 p-4 text-xs">
                 <p className="font-extrabold text-slate-900">
-                  Cuenta activa para pagos ({activeBankAccount.bank})
+                  Cuenta activa para transferencia o depósito ({activeBankAccount.bank})
                 </p>
 
                 <div className="space-y-2">
@@ -1274,28 +1588,6 @@ export default function CheckReservation({
               </div>
             )}
 
-            {abonoSuccess && (
-              <div className="tt-step-enter space-y-3 rounded-2xl border border-emerald-300 bg-emerald-50 p-4 text-xs text-emerald-950">
-                <p className="text-sm font-extrabold text-emerald-900">
-                  ✓ ¡Comprobante recibido por {formatMXN(abonoSuccess.amount)}!
-                </p>
-                <p>
-                  Quedó en revisión con nuestro equipo. En cuanto lo verifiquemos en cuenta, se sumará a tu saldo y te notificaremos.
-                </p>
-                <a
-                  href={buildWhatsAppConfirmationUrl({
-                    phone: BRAND_INFO.phone || '2381280864',
-                    message: `Hola ${BRAND_INFO.agencyName}, acabo de registrar un abono de ${formatMXN(abonoSuccess.amount)} para mi reservación ${abonoSuccess.folio} (${selectedReservation.tour_title}).\n\nEnlace de mi reservación:\n${directLink}`,
-                  })}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-block rounded-xl bg-emerald-600 px-4 py-2 text-xs font-extrabold text-white hover:bg-emerald-700"
-                >
-                  Avisar por WhatsApp que envié mi abono →
-                </a>
-              </div>
-            )}
-
             <form onSubmit={handleUploadAbono} className="space-y-4">
               <div>
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1329,6 +1621,7 @@ export default function CheckReservation({
                   Foto, captura o PDF del comprobante *
                 </label>
                 <input
+                  key={abonoFileInputKey}
                   type="file"
                   required
                   accept="image/*,application/pdf"
@@ -1425,84 +1718,269 @@ export default function CheckReservation({
       {/* ==================================================================== */}
       {/* SUB-VISTA C: EDITAR DATOS PERMITIDOS (SIN CURP)                      */}
       {/* ==================================================================== */}
-      {activeSubView === 'edit' && !tripConcluded && (
-        <form
-          onSubmit={handleSaveAllowedEdits}
-          className="tt-step-enter mx-auto max-w-2xl space-y-4 rounded-3xl border border-slate-200 bg-white p-6 shadow-sm"
-        >
-          <div>
-            <h3 className="text-lg font-black text-slate-900">
-              Actualizar datos de contacto y asistentes
-            </h3>
-            <p className="text-xs text-slate-500">
-              Puedes actualizar tu correo, contacto de emergencia y los nombres de las personas que viajan.
-            </p>
-          </div>
+      {activeSubView === 'edit' && !tripConcluded && (() => {
+        const editEmailTypo = detectEmailTypo(editEmail);
+        const editEmLen = normalizePhone10(editEmergencyPhone).length;
+        const holderPhone10 = normalizePhone10(selectedReservation.phone || '');
+        const editSamePhone =
+          holderPhone10.length === 10 &&
+          editEmLen === 10 &&
+          normalizePhone10(editEmergencyPhone) === holderPhone10;
 
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div>
-              <label className="block text-xs font-bold text-slate-700">Correo electrónico</label>
-              <input
-                type="email"
-                required
-                value={editEmail}
-                onChange={(e) => { setEditEmail(e.target.value); setEditDirty(true); }}
-                className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-slate-700">
-                Contacto de emergencia
-              </label>
-              <input
-                type="text"
-                required
-                value={editEmergencyContact}
-                onChange={(e) => { setEditEmergencyContact(e.target.value); setEditDirty(true); }}
-                className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm"
-              />
-            </div>
-          </div>
-
-          <div className="space-y-2.5">
-            <label className="block text-xs font-bold text-slate-700">
-              Nombres completos de asistentes
-            </label>
-            {editAttendeeNames.map((nameItem, idx) => (
-              <input
-                key={idx}
-                type="text"
-                required
-                value={nameItem}
-                onChange={(e) => {
-                  const next = [...editAttendeeNames];
-                  next[idx] = e.target.value;
-                  setEditAttendeeNames(next);
-                  setEditDirty(true);
-                }}
-                placeholder={`Asistente ${idx + 1}`}
-                className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm"
-              />
-            ))}
-          </div>
-
-          {saveMessage && (
-            <p className="rounded-xl bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-800">
-              {saveMessage}
-            </p>
-          )}
-
-          <button
-            type="submit"
-            disabled={savingChanges}
-            className="w-full rounded-2xl bg-blue-600 py-3 text-sm font-extrabold text-white shadow-sm hover:bg-blue-700 disabled:opacity-60"
-            style={{ cursor: 'pointer' }}
+        return (
+          <form
+            onSubmit={handleSaveAllowedEdits}
+            className="tt-step-enter mx-auto max-w-2xl space-y-5 rounded-3xl border border-slate-200 bg-white p-6 shadow-sm"
           >
-            {savingChanges ? 'Guardando cambios...' : 'Guardar cambios'}
-          </button>
-        </form>
-      )}
+            <div>
+              <h3 className="text-lg font-black text-slate-900">
+                Actualizar datos de contacto y asistentes
+              </h3>
+              <p className="text-xs text-slate-500">
+                Puedes actualizar tu correo, contacto de emergencia y los nombres de las personas que viajan. Las etiquetas de tarifa/edad se conservan protegidas automáticamente.
+              </p>
+            </div>
+
+            <div className="space-y-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-700">Correo electrónico *</label>
+                <input
+                  type="email"
+                  required
+                  value={editEmail}
+                  onChange={(e) => {
+                    setEditEmail(e.target.value.replace(/\s+/g, ''));
+                    setEditDirty(true);
+                    setSaveError('');
+                  }}
+                  className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm"
+                />
+                {editEmailTypo && (
+                  <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-950">
+                    <span>
+                      ¿Quisiste decir <strong>{editEmailTypo}</strong>?
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditEmail(editEmailTypo);
+                        setEditDirty(true);
+                        setSaveError('');
+                      }}
+                      className="rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-extrabold text-white hover:bg-amber-700"
+                      style={{ cursor: 'pointer' }}
+                    >
+                      Corregir
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 space-y-3">
+                <p className="text-xs font-extrabold text-slate-800">
+                  Contacto de emergencia (persona que no viaja contigo) *
+                </p>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600">
+                      Nombre y parentesco *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={editEmergencyName}
+                      onChange={(e) => {
+                        setEditEmergencyName(e.target.value);
+                        setEditDirty(true);
+                        setSaveError('');
+                      }}
+                      placeholder="Ej. Rosa Hernández (Mamá)"
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="block text-[11px] font-bold text-slate-600">
+                        Teléfono (10 dígitos) *
+                      </label>
+                      <span
+                        className={`text-[11px] font-bold ${
+                          editSamePhone
+                            ? 'text-rose-600'
+                            : editEmLen === 10
+                            ? 'text-emerald-700'
+                            : 'text-slate-400'
+                        }`}
+                      >
+                        {editEmLen}/10
+                      </span>
+                    </div>
+                    <input
+                      type="tel"
+                      inputMode="numeric"
+                      maxLength={14}
+                      required
+                      value={editEmergencyPhone}
+                      onChange={(e) => {
+                        setEditEmergencyPhone(normalizePhone10(e.target.value));
+                        setEditDirty(true);
+                        setSaveError('');
+                      }}
+                      placeholder="Ej. 2389876543"
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-semibold tracking-wide"
+                    />
+                  </div>
+                </div>
+                {editSamePhone && (
+                  <p className="text-[11px] font-bold text-rose-600">
+                    El teléfono de emergencia debe ser distinto al WhatsApp del titular.
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              <label className="block text-xs font-extrabold text-slate-700">
+                Nombres completos de asistentes *
+              </label>
+              {editAttendeeItems.map((item, idx) => (
+                <div
+                  key={idx}
+                  className="rounded-2xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-extrabold text-slate-700">
+                      Asistente {idx + 1}
+                    </span>
+                    {item.tag && (
+                      <span className="rounded-full bg-indigo-100 px-2.5 py-0.5 text-[10px] font-bold text-indigo-800">
+                        {item.tag.replace(/^\(|\)$/g, '')}
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid gap-2.5 sm:grid-cols-2">
+                    <input
+                      type="text"
+                      required
+                      value={item.firstName}
+                      onChange={(e) => {
+                        const next = [...editAttendeeItems];
+                        next[idx] = { ...next[idx], firstName: e.target.value };
+                        setEditAttendeeItems(next);
+                        setEditDirty(true);
+                        setSaveError('');
+                      }}
+                      placeholder="Nombre(s) *"
+                      className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm"
+                    />
+                    <input
+                      type="text"
+                      required
+                      value={item.lastName}
+                      onChange={(e) => {
+                        const next = [...editAttendeeItems];
+                        next[idx] = { ...next[idx], lastName: e.target.value };
+                        setEditAttendeeItems(next);
+                        setEditDirty(true);
+                        setSaveError('');
+                      }}
+                      placeholder="Apellidos *"
+                      className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm"
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {saveError && (
+              <p className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-bold text-rose-700">
+                {saveError}
+              </p>
+            )}
+
+            {saveMessage && (
+              <p className="rounded-xl bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-800">
+                {saveMessage}
+              </p>
+            )}
+
+            <button
+              type="submit"
+              disabled={savingChanges}
+              className="w-full rounded-2xl bg-blue-600 py-3 text-sm font-extrabold text-white shadow-sm hover:bg-blue-700 disabled:opacity-60"
+              style={{ cursor: 'pointer' }}
+            >
+              {savingChanges ? 'Guardando cambios...' : 'Guardar cambios'}
+            </button>
+          </form>
+        );
+      })()}
+
+      {/* Modal de confirmación inmediata al subir comprobante de abono */}
+      {typeof document !== 'undefined' &&
+        abonoConfirmModalOpen &&
+        abonoSuccess &&
+        createPortal(
+          <div
+            onClick={() => setAbonoConfirmModalOpen(false)}
+            style={{
+              position: 'fixed',
+              inset: 0,
+              zIndex: 90,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              backgroundColor: 'rgba(15, 23, 42, 0.65)',
+              padding: '16px',
+            }}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="tt-step-enter w-full max-w-md space-y-4 rounded-3xl border-2 border-emerald-300 bg-white p-6 shadow-2xl"
+            >
+              <div className="flex flex-col items-center text-center space-y-2.5">
+                <div className="flex h-14 w-14 items-center justify-center rounded-full bg-emerald-100 text-3xl text-emerald-700">
+                  ✓
+                </div>
+                <span className="rounded-full bg-emerald-100 px-3 py-0.5 text-[11px] font-extrabold text-emerald-800">
+                  Comprobante enviado correctamente
+                </span>
+                <h3 className="text-xl font-black text-slate-900">
+                  ¡Recibimos tu abono por {formatMXN(abonoSuccess.amount)}!
+                </h3>
+                <p className="text-xs leading-relaxed text-slate-600">
+                  Tu comprobante para el folio{' '}
+                  <strong className="font-mono text-slate-900">{abonoSuccess.folio}</strong> ya se encuentra{' '}
+                  <strong>en revisión</strong> con nuestro equipo. En cuanto lo validemos en cuenta, recibirás una{' '}
+                  <strong>notificación de confirmación por correo electrónico y/o WhatsApp</strong>.
+                </p>
+              </div>
+
+              <div className="flex flex-col gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setAbonoConfirmModalOpen(false)}
+                  className="w-full rounded-2xl bg-emerald-600 py-3 text-sm font-extrabold text-white shadow-sm transition hover:bg-emerald-700"
+                  style={{ cursor: 'pointer' }}
+                >
+                  Entendido
+                </button>
+                <a
+                  href={buildWhatsAppConfirmationUrl({
+                    phone: BRAND_INFO.phone || '2381280864',
+                    message: `Hola ${BRAND_INFO.agencyName}, acabo de registrar un abono de ${formatMXN(abonoSuccess.amount)} para mi reservación ${abonoSuccess.folio} (${selectedReservation.tour_title}).\n\nEnlace de mi reservación:\n${directLink}`,
+                  })}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="w-full rounded-2xl border border-emerald-200 bg-emerald-50 py-2.5 text-center text-xs font-extrabold text-emerald-900 hover:bg-emerald-100"
+                >
+                  Avisar también por WhatsApp →
+                </a>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

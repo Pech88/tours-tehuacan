@@ -18,6 +18,10 @@ import {
   DEFAULT_INCLUSIONS,
   isLodgingInclusion,
   tourHasLodging,
+  tourIsConcert,
+  tourOffers3MSI,
+  getReservationPaymentMethod,
+  formatPaymentMethodLabel,
   normalizeTourPackages,
   getTourDisplayPrices,
   calculateChildUnitPrice,
@@ -404,6 +408,7 @@ export default function AgencyPanel({
   onChangeActiveTicketTemplate,
   mediaFocalPoints = {},
   onSaveMediaFocalPoints,
+  onSaveTourOrder,
   navHistory,
   onRefreshAll,
 }) {
@@ -493,6 +498,8 @@ export default function AgencyPanel({
     card_media_id: '',
     image_url: '',
     is_active: true,
+    is_concert: false,
+    offers_3msi: true,
     inclusions: DEFAULT_INCLUSIONS.slice(0, 5),
     lodging_cost_per_person: '',
     hotel_name: '',
@@ -502,8 +509,11 @@ export default function AgencyPanel({
       {
         id: `pkg_${Date.now()}`,
         name: 'Tarifa general',
+        card_price: '',
+        cash_price: '',
         normal_price: '',
         client_price: '',
+        card_child_price: '',
         min_deposit_per_seat: '',
         includes_lodging: true,
       },
@@ -735,29 +745,165 @@ export default function AgencyPanel({
     }
   };
 
+  // Ordenamiento arrastrable y con flechas para "Tours existentes"
+  const [optimisticTourOrder, setOptimisticTourOrder] = useState(null);
+  const [draggingTourId, setDraggingTourId] = useState(null);
+  const [dragOverTourId, setDragOverTourId] = useState(null);
+  const [savingTourOrder, setSavingTourOrder] = useState(false);
+  const tourCardRefs = useRef({});
+  const dragTourStateRef = useRef(null);
+
+  useEffect(() => {
+    setOptimisticTourOrder(null);
+  }, [tours]);
+
+  const orderedTours = useMemo(() => {
+    if (!Array.isArray(optimisticTourOrder) || optimisticTourOrder.length === 0) {
+      return tours;
+    }
+    const orderIdx = new Map(optimisticTourOrder.map((id, i) => [String(id), i]));
+    return [...tours].sort((a, b) => {
+      const ia = orderIdx.has(String(a.id)) ? orderIdx.get(String(a.id)) : Number.MAX_SAFE_INTEGER;
+      const ib = orderIdx.has(String(b.id)) ? orderIdx.get(String(b.id)) : Number.MAX_SAFE_INTEGER;
+      return ia - ib;
+    });
+  }, [tours, optimisticTourOrder]);
+
   const toursById = useMemo(() => {
     const map = {};
-    tours.forEach((t) => {
+    orderedTours.forEach((t) => {
       map[String(t.id)] = t;
     });
     return map;
-  }, [tours]);
+  }, [orderedTours]);
 
   const activeToursList = useMemo(
-    () => tours.filter((t) => t.is_active !== false),
-    [tours]
+    () => orderedTours.filter((t) => t.is_active !== false),
+    [orderedTours]
   );
 
   const archivedToursList = useMemo(
-    () => tours.filter((t) => t.is_active === false),
-    [tours]
+    () => orderedTours.filter((t) => t.is_active === false),
+    [orderedTours]
   );
 
   const filteredToursForList = useMemo(() => {
     if (tourListFilter === 'active') return activeToursList;
     if (tourListFilter === 'archived') return archivedToursList;
-    return tours;
-  }, [tourListFilter, activeToursList, archivedToursList, tours]);
+    return orderedTours;
+  }, [tourListFilter, activeToursList, archivedToursList, orderedTours]);
+
+  const commitTourReorder = async (fromVisibleIdx, toVisibleIdx) => {
+    if (
+      fromVisibleIdx < 0 ||
+      toVisibleIdx < 0 ||
+      fromVisibleIdx === toVisibleIdx ||
+      fromVisibleIdx >= filteredToursForList.length ||
+      toVisibleIdx >= filteredToursForList.length
+    ) {
+      return;
+    }
+    clearMessages();
+
+    const allIds = orderedTours.map((t) => String(t.id));
+    const visibleIds = filteredToursForList.map((t) => String(t.id));
+    const visibleSlotIndices = visibleIds.map((id) => allIds.indexOf(id));
+
+    const nextVisibleIds = [...visibleIds];
+    const [movedId] = nextVisibleIds.splice(fromVisibleIdx, 1);
+    nextVisibleIds.splice(toVisibleIdx, 0, movedId);
+
+    const nextAllIds = [...allIds];
+    visibleSlotIndices.forEach((slotIdx, i) => {
+      if (slotIdx >= 0) {
+        nextAllIds[slotIdx] = nextVisibleIds[i];
+      }
+    });
+
+    setOptimisticTourOrder(nextAllIds);
+    if (!onSaveTourOrder) {
+      setFeedback('Orden actualizado en vista previa. Actualiza ToursTehuacanApp.jsx para sincronizarlo en el catálogo público.');
+      return;
+    }
+
+    setSavingTourOrder(true);
+    try {
+      const res = await onSaveTourOrder(nextAllIds);
+      if (res?.synced) {
+        setFeedback('Orden de tours guardado y actualizado para el catálogo público.');
+      } else {
+        setFeedback('Orden guardado localmente en este navegador. Verifica la tabla app_settings en Supabase.');
+      }
+    } finally {
+      setSavingTourOrder(false);
+    }
+  };
+
+  const handleTourDragPointerDown = (e, tourId, visibleIdx) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (filteredToursForList.length < 2 || savingTourOrder) return;
+    e.preventDefault();
+    const idStr = String(tourId);
+    dragTourStateRef.current = {
+      pointerId: e.pointerId,
+      sourceId: idStr,
+      sourceIdx: visibleIdx,
+      targetId: idStr,
+      targetIdx: visibleIdx,
+    };
+    setDraggingTourId(idStr);
+    setDragOverTourId(idStr);
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    } catch {
+      // ignore pointer capture errors
+    }
+  };
+
+  const handleTourDragPointerMove = (e) => {
+    const drag = dragTourStateRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const pointerY = e.clientY;
+    let bestIdx = drag.sourceIdx;
+    let bestId = drag.sourceId;
+    let bestDist = Infinity;
+
+    filteredToursForList.forEach((item, idx) => {
+      const el = tourCardRefs.current[String(item.id)];
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const midY = rect.top + rect.height / 2;
+      const dist = Math.abs(pointerY - midY);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = idx;
+        bestId = String(item.id);
+      }
+    });
+
+    if (drag.targetId !== bestId) {
+      drag.targetId = bestId;
+      drag.targetIdx = bestIdx;
+      setDragOverTourId(bestId);
+    }
+  };
+
+  const handleTourDragPointerEnd = (e) => {
+    const drag = dragTourStateRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    dragTourStateRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture?.(e.pointerId);
+    } catch {
+      // ignore
+    }
+    const { sourceIdx, targetIdx } = drag;
+    setDraggingTourId(null);
+    setDragOverTourId(null);
+    if (targetIdx !== sourceIdx) {
+      commitTourReorder(sourceIdx, targetIdx);
+    }
+  };
 
   const paymentsByReservation = useMemo(() => {
     const map = {};
@@ -1340,8 +1486,11 @@ export default function AgencyPanel({
         {
           id: `pkg_${Date.now()}_${prev.packages.length + 1}`,
           name: '',
+          card_price: '',
+          cash_price: '',
           normal_price: '',
           client_price: '',
+          card_child_price: '',
           min_deposit_per_seat: '',
           includes_lodging: true,
         },
@@ -1415,11 +1564,19 @@ export default function AgencyPanel({
   // Tours CRUD (Ver / Editar / Eliminar)
   const handleEditTourClick = (tour) => {
     clearMessages();
+    const isConcert = tourIsConcert(tour);
+    const offers3Msi = tourOffers3MSI(tour);
     const pkgs = normalizeTourPackages(tour).map((p, idx) => ({
       id: p.id || `pkg_${idx + 1}`,
       name: p.name || (idx === 0 ? 'Tarifa general' : `Paquete ${idx + 1}`),
-      normal_price: String(p.normal_price ?? ''),
+      card_price: String(p.card_price ?? p.normal_price ?? ''),
+      cash_price: String(p.cash_price ?? p.normal_price ?? ''),
+      normal_price: String(p.card_price ?? p.normal_price ?? ''),
       client_price: String(p.client_price ?? ''),
+      card_child_price:
+        p.card_child_price !== null && p.card_child_price !== undefined
+          ? String(p.card_child_price)
+          : '',
       min_deposit_per_seat: String(p.min_deposit_per_seat ?? ''),
       includes_lodging: p.includes_lodging !== false,
     }));
@@ -1447,6 +1604,8 @@ export default function AgencyPanel({
       card_media_id: tour.card_media_id || '',
       image_url: tour.image_url || '',
       is_active: tour.is_active !== false,
+      is_concert: isConcert,
+      offers_3msi: offers3Msi,
       inclusions: Array.isArray(tour.inclusions) ? [...tour.inclusions] : [],
       lodging_cost_per_person:
         tour.lodging_cost_per_person !== undefined && tour.lodging_cost_per_person !== null
@@ -1465,8 +1624,11 @@ export default function AgencyPanel({
               {
                 id: 'pkg_1',
                 name: 'Tarifa general',
+                card_price: '',
+                cash_price: '',
                 normal_price: '',
                 client_price: '',
+                card_child_price: '',
                 min_deposit_per_seat: '',
                 includes_lodging: true,
               },
@@ -1508,33 +1670,63 @@ export default function AgencyPanel({
       return;
     }
 
-    const hasLodging = tourFormHasLodging;
+    const isConcert = Boolean(tourForm.is_concert);
+    const offers3Msi = Boolean(tourForm.offers_3msi);
+    const hasLodging = !isConcert && tourFormHasLodging;
+    const lodgingCost = hasLodging ? Math.max(0, Number(tourForm.lodging_cost_per_person) || 0) : 0;
+
     const cleanedPackages = tourForm.packages.map((p, idx) => {
-      const normalPrice = Math.max(0, Number(p.normal_price) || 0);
-      const clientPrice =
-        p.client_price !== '' && p.client_price !== null
-          ? Math.max(0, Number(p.client_price) || 0)
-          : normalPrice;
+      const cardPrice = Math.max(0, Number(p.card_price || p.normal_price) || 0);
+      const cashPrice = isConcert
+        ? cardPrice
+        : p.cash_price !== '' && p.cash_price !== null && p.cash_price !== undefined
+        ? Math.max(0, Number(p.cash_price) || 0)
+        : cardPrice;
+      const clientPrice = isConcert
+        ? cardPrice
+        : p.client_price !== '' && p.client_price !== null && p.client_price !== undefined
+        ? Math.max(0, Number(p.client_price) || 0)
+        : cashPrice;
+      const pkgIncludesLodging = hasLodging ? p.includes_lodging !== false : false;
+      const rawCardChild = p.card_child_price;
+      const cardChildPrice = pkgIncludesLodging
+        ? rawCardChild !== '' && rawCardChild !== null && rawCardChild !== undefined
+          ? Math.max(0, Number(rawCardChild) || 0)
+          : Math.max(0, cardPrice - lodgingCost)
+        : null;
       const minDeposit = Math.max(0, Number(p.min_deposit_per_seat) || 0);
       return {
         id: p.id || `pkg_${idx + 1}`,
         name:
           String(p.name || '').trim() ||
           (tourForm.packages.length === 1 ? 'Tarifa general' : `Paquete ${idx + 1}`),
-        normal_price: normalPrice,
+        card_price: cardPrice,
+        cash_price: cashPrice,
+        normal_price: cardPrice,
         client_price: clientPrice,
+        card_child_price: cardChildPrice,
         min_deposit_per_seat: minDeposit,
-        includes_lodging: hasLodging ? p.includes_lodging !== false : false,
+        includes_lodging: pkgIncludesLodging,
+        is_concert: isConcert,
+        offers_3msi: offers3Msi,
       };
     });
 
-    if (cleanedPackages.some((p) => p.normal_price <= 0)) {
-      setErrorMsg('Ingresa un Precio normal mayor a $0 en cada paquete del tour.');
+    if (cleanedPackages.some((p) => p.card_price <= 0)) {
+      setErrorMsg(
+        isConcert
+          ? 'Ingresa un Precio único mayor a $0 en cada paquete del tour.'
+          : 'Ingresa un Precio normal (Tarjeta) mayor a $0 en cada paquete del tour.'
+      );
+      return;
+    }
+
+    if (!isConcert && cleanedPackages.some((p) => p.cash_price <= 0)) {
+      setErrorMsg('Ingresa un Precio en efectivo mayor a $0 en cada paquete del tour.');
       return;
     }
 
     const anyPkgIncludesLodging = hasLodging && cleanedPackages.some((p) => p.includes_lodging);
-    const lodgingCost = hasLodging ? Math.max(0, Number(tourForm.lodging_cost_per_person) || 0) : 0;
     if (anyPkgIncludesLodging && lodgingCost <= 0) {
       setErrorMsg(
         'Marcaste Hospedaje en el viaje. Ingresa el costo de hospedaje por persona ($) para calcular el descuento a menores de 10 años y habitaciones extra.'
@@ -2673,6 +2865,21 @@ export default function AgencyPanel({
             <span className="font-semibold text-slate-700">Niños en piernas:</span>{' '}
             <span className="text-slate-800">{infants}</span>
           </div>
+          <div>
+            <span className="font-semibold text-slate-700">Método de pago:</span>{' '}
+            <span
+              className={`rounded-full px-2 py-0.5 text-xs font-bold ${
+                getReservationPaymentMethod(res) === 'card'
+                  ? 'bg-indigo-100 text-indigo-800'
+                  : 'bg-emerald-100 text-emerald-800'
+              }`}
+            >
+              {formatPaymentMethodLabel(
+                getReservationPaymentMethod(res),
+                res.tour ? tourOffers3MSI(res.tour) : true
+              )}
+            </span>
+          </div>
           {res.promo_code_used && (
             <div className="sm:col-span-2">
               <span className="font-semibold text-slate-700">Código aplicado:</span>{' '}
@@ -3765,7 +3972,7 @@ export default function AgencyPanel({
                 </div>
               </div>
 
-              <div>
+              <div className="flex flex-wrap gap-4 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5">
                 <label className="flex cursor-pointer items-center gap-2 text-xs font-bold text-slate-700">
                   <input
                     type="checkbox"
@@ -3776,7 +3983,39 @@ export default function AgencyPanel({
                   />
                   Tour activo en catálogo público
                 </label>
+
+                <label className="flex cursor-pointer items-center gap-2 text-xs font-bold text-purple-900">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(tourForm.is_concert)}
+                    onChange={(e) => {
+                      const nextConcert = e.target.checked;
+                      setTourForm((p) => ({
+                        ...p,
+                        is_concert: nextConcert,
+                        offers_3msi: nextConcert ? false : true,
+                      }));
+                    }}
+                  />
+                  Tour de concierto / evento (precio único)
+                </label>
+
+                <label className="flex cursor-pointer items-center gap-2 text-xs font-bold text-blue-900">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(tourForm.offers_3msi)}
+                    onChange={(e) =>
+                      setTourForm((p) => ({ ...p, offers_3msi: e.target.checked }))
+                    }
+                  />
+                  Ofrece 3 MSI con tarjeta
+                </label>
               </div>
+              {tourForm.is_concert && (
+                <p className="rounded-xl border border-purple-200 bg-purple-50 px-3 py-2 text-[11px] font-semibold text-purple-900">
+                  Modo Concierto activo: aplica un solo precio para tarjeta y efectivo. No aplican códigos de precio de cliente (solo códigos de descuento directo fijo).
+                </p>
+              )}
             </div>
 
             {/* 2. Lista predeterminada de Qué incluye + guardar elementos nuevos */}
@@ -3978,13 +4217,35 @@ export default function AgencyPanel({
 
               <div className="space-y-3">
                 {tourForm.packages.map((pkg, pkgIdx) => {
-                  const pkgHasLodging = tourFormHasLodging && pkg.includes_lodging !== false;
-                  const previewChildPrice = calculateChildUnitPrice({
-                    normalPrice: pkg.normal_price,
+                  const isConcert = Boolean(tourForm.is_concert);
+                  const pkgHasLodging = !isConcert && tourFormHasLodging && pkg.includes_lodging !== false;
+                  const cardPriceVal = pkg.card_price !== '' && pkg.card_price !== undefined ? pkg.card_price : pkg.normal_price;
+                  const cashPriceVal = pkg.cash_price !== '' && pkg.cash_price !== undefined ? pkg.cash_price : pkg.normal_price;
+                  const previewChildCash = calculateChildUnitPrice({
+                    cardPrice: cardPriceVal,
+                    cashPrice: cashPriceVal,
                     clientPrice: pkg.client_price,
+                    cardChildPrice: pkg.card_child_price,
                     hasLodging: pkgHasLodging,
                     lodgingCostPerPerson: tourForm.lodging_cost_per_person,
+                    paymentMethod: 'cash',
+                    isConcert,
                   });
+                  const previewChildCard = calculateChildUnitPrice({
+                    cardPrice: cardPriceVal,
+                    cashPrice: cashPriceVal,
+                    clientPrice: pkg.client_price,
+                    cardChildPrice: pkg.card_child_price,
+                    hasLodging: pkgHasLodging,
+                    lodgingCostPerPerson: tourForm.lodging_cost_per_person,
+                    paymentMethod: 'card',
+                    isConcert,
+                  });
+                  const defaultCardChildPlaceholder = Math.max(
+                    0,
+                    (Number(cardPriceVal) || 0) - (Number(tourForm.lodging_cost_per_person) || 0)
+                  );
+
                   return (
                     <div
                       key={pkg.id || pkgIdx}
@@ -3995,9 +4256,11 @@ export default function AgencyPanel({
                           <span className="text-xs font-bold text-slate-700">
                             {tourForm.packages.length > 1
                               ? `Paquete ${pkgIdx + 1}`
+                              : isConcert
+                              ? 'Tarifa única de concierto'
                               : 'Tarifa principal'}
                           </span>
-                          {tourFormHasLodging && (
+                          {!isConcert && tourFormHasLodging && (
                             <label className="flex cursor-pointer items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-900">
                               <input
                                 type="checkbox"
@@ -4043,71 +4306,166 @@ export default function AgencyPanel({
                         </div>
                       )}
 
-                      <div className="grid gap-2.5 sm:grid-cols-3">
-                        <div>
-                          <label className="block text-[11px] font-semibold text-slate-600">
-                            Precio normal ($) *
-                          </label>
-                          <input
-                            type="number"
-                            step="0.01"
-                            min="0"
-                            required
-                            value={pkg.normal_price}
-                            onChange={(e) =>
-                              handlePackageFieldChange(pkgIdx, 'normal_price', e.target.value)
-                            }
-                            className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-1.5 text-sm"
-                          />
+                      {isConcert ? (
+                        <div className="grid gap-2.5 sm:grid-cols-2">
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-600">
+                              Precio único ($) *
+                            </label>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              required
+                              value={cardPriceVal}
+                              onChange={(e) => {
+                                handlePackageFieldChange(pkgIdx, 'card_price', e.target.value);
+                                handlePackageFieldChange(pkgIdx, 'normal_price', e.target.value);
+                                handlePackageFieldChange(pkgIdx, 'cash_price', e.target.value);
+                                handlePackageFieldChange(pkgIdx, 'client_price', e.target.value);
+                              }}
+                              className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-1.5 text-sm font-bold"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-600">
+                              Anticipo/asiento ($)
+                            </label>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              value={pkg.min_deposit_per_seat}
+                              onChange={(e) =>
+                                handlePackageFieldChange(
+                                  pkgIdx,
+                                  'min_deposit_per_seat',
+                                  e.target.value
+                                )
+                              }
+                              className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-1.5 text-sm"
+                            />
+                          </div>
                         </div>
-                        <div>
-                          <label className="block text-[11px] font-semibold text-slate-600">
-                            Precio clientes ($)
-                          </label>
-                          <input
-                            type="number"
-                            step="0.01"
-                            min="0"
-                            value={pkg.client_price}
-                            onChange={(e) =>
-                              handlePackageFieldChange(pkgIdx, 'client_price', e.target.value)
-                            }
-                            className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-1.5 text-sm"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-[11px] font-semibold text-slate-600">
-                            Anticipo/asiento ($)
-                          </label>
-                          <input
-                            type="number"
-                            step="0.01"
-                            min="0"
-                            value={pkg.min_deposit_per_seat}
-                            onChange={(e) =>
-                              handlePackageFieldChange(
-                                pkgIdx,
-                                'min_deposit_per_seat',
-                                e.target.value
-                              )
-                            }
-                            className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-1.5 text-sm"
-                          />
-                        </div>
-                      </div>
+                      ) : (
+                        <>
+                          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-700">
+                                Precio normal · Tarjeta{tourForm.offers_3msi ? ' (3 MSI)' : ''} ($) *
+                              </label>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                required
+                                value={cardPriceVal}
+                                onChange={(e) => {
+                                  handlePackageFieldChange(pkgIdx, 'card_price', e.target.value);
+                                  handlePackageFieldChange(pkgIdx, 'normal_price', e.target.value);
+                                }}
+                                className="mt-1 w-full rounded-xl border border-blue-300 bg-blue-50/30 px-3 py-1.5 text-sm font-semibold"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-semibold text-emerald-800">
+                                Precio efectivo / transf. ($) *
+                              </label>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                required
+                                value={cashPriceVal}
+                                onChange={(e) =>
+                                  handlePackageFieldChange(pkgIdx, 'cash_price', e.target.value)
+                                }
+                                className="mt-1 w-full rounded-xl border border-emerald-300 bg-emerald-50/30 px-3 py-1.5 text-sm font-semibold"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-600">
+                                Precio clientes ($)
+                              </label>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                value={pkg.client_price}
+                                onChange={(e) =>
+                                  handlePackageFieldChange(pkgIdx, 'client_price', e.target.value)
+                                }
+                                className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-1.5 text-sm"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-600">
+                                Anticipo/asiento ($)
+                              </label>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                value={pkg.min_deposit_per_seat}
+                                onChange={(e) =>
+                                  handlePackageFieldChange(
+                                    pkgIdx,
+                                    'min_deposit_per_seat',
+                                    e.target.value
+                                  )
+                                }
+                                className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-1.5 text-sm"
+                              />
+                            </div>
+                          </div>
 
-                      {Number(pkg.normal_price) > 0 && (
-                        <p className="text-[11px] text-slate-500">
-                          Niños (≤10 años con asiento) pagarán:{' '}
-                          <strong className="text-slate-800">
-                            {formatMXN(previewChildPrice)}
-                          </strong>
-                          {pkgHasLodging
-                            ? ` (Precio normal ${formatMXN(pkg.normal_price)} − hospedaje ${formatMXN(tourForm.lodging_cost_per_person || 0)})`
-                            : tourFormHasLodging
-                            ? ' (Precio de cliente · paquete sin hospedaje)'
-                            : ' (Precio de cliente)'}
-                        </p>
+                          {pkgHasLodging && (
+                            <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-3">
+                              <label className="block text-[11px] font-bold text-indigo-950">
+                                Precio niño (≤10 años) pagando con tarjeta ($)
+                              </label>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                placeholder={
+                                  defaultCardChildPlaceholder > 0
+                                    ? `Ej. ${defaultCardChildPlaceholder}`
+                                    : 'Ej. 1700'
+                                }
+                                value={pkg.card_child_price ?? ''}
+                                onChange={(e) =>
+                                  handlePackageFieldChange(
+                                    pkgIdx,
+                                    'card_child_price',
+                                    e.target.value
+                                  )
+                                }
+                                className="mt-1 w-full max-w-xs rounded-xl border border-indigo-300 bg-white px-3 py-1.5 text-sm font-semibold"
+                              />
+                              <p className="mt-1 text-[10px] text-indigo-800">
+                                Si lo dejas vacío, se calcula automáticamente como Precio Tarjeta − Hospedaje ({formatMXN(defaultCardChildPlaceholder)}).
+                              </p>
+                            </div>
+                          )}
+
+                          {Number(cardPriceVal) > 0 && (
+                            <div className="rounded-lg bg-slate-50 px-3 py-2 text-[11px] text-slate-600 space-y-0.5">
+                              <p>
+                                <strong>Con Tarjeta:</strong> Adulto {formatMXN(cardPriceVal)} · Niño (≤10) {formatMXN(previewChildCard)}
+                                {Number(cashPriceVal) > 0 && Number(cashPriceVal) < Number(cardPriceVal)
+                                  ? ` · Con código cliente baja a ${formatMXN(cashPriceVal)} (adulto)`
+                                  : ''}
+                              </p>
+                              <p>
+                                <strong>Efectivo / Transf.:</strong> Adulto {formatMXN(cashPriceVal || cardPriceVal)} · Niño (≤10) {formatMXN(previewChildCash)}
+                                {Number(pkg.client_price) > 0
+                                  ? ` · Con código cliente baja a ${formatMXN(pkg.client_price)} (adulto)`
+                                  : ''}
+                              </p>
+                            </div>
+                          )}
+                        </>
                       )}
                     </div>
                   );
@@ -4296,6 +4654,11 @@ export default function AgencyPanel({
                 <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
                   Tours existentes ({filteredToursForList.length} de {tours.length})
                 </h4>
+                {filteredToursForList.length > 1 && (
+                  <span className="text-[11px] font-medium text-slate-400">
+                    {savingTourOrder ? 'Guardando orden...' : 'Arrastra ⠿ o usa ↑ ↓ para ordenar'}
+                  </span>
+                )}
               </div>
 
               <div className="flex flex-wrap gap-1.5">
@@ -4329,7 +4692,7 @@ export default function AgencyPanel({
                   : 'Aún no hay tours registrados.'}
               </div>
             ) : (
-              filteredToursForList.map((t) => {
+              filteredToursForList.map((t, visibleIdx) => {
                 const priceInfo = getTourDisplayPrices(t);
                 const datesOfTour = tourDates.filter(
                   (d) => String(d.tour_id) === String(t.id)
@@ -4354,19 +4717,88 @@ export default function AgencyPanel({
                 );
                 const thumbUrl = cardMedia?.file_url || t.image_url || '';
                 const isArchived = t.is_active === false;
+                const isDraggingThis = draggingTourId === String(t.id);
+                const isDropTarget =
+                  Boolean(draggingTourId) &&
+                  dragOverTourId === String(t.id) &&
+                  draggingTourId !== String(t.id);
 
                 return (
                   <div
                     key={t.id}
+                    ref={(el) => {
+                      if (el) {
+                        tourCardRefs.current[String(t.id)] = el;
+                      } else {
+                        delete tourCardRefs.current[String(t.id)];
+                      }
+                    }}
                     className={`space-y-2.5 rounded-xl border p-3.5 text-xs transition ${
-                      String(tourForm.id) === String(t.id)
+                      isDropTarget
+                        ? 'border-2 border-blue-500 bg-blue-50/70 shadow-md'
+                        : isDraggingThis
+                        ? 'border-2 border-indigo-400 bg-indigo-50/40 opacity-75 shadow-sm'
+                        : String(tourForm.id) === String(t.id)
                         ? 'border-blue-500 bg-blue-50/30'
                         : isArchived
                         ? 'border-slate-200 bg-slate-50/80'
                         : 'border-slate-200 bg-white'
                     }`}
                   >
-                    <div className="flex items-start gap-3">
+                    {isDropTarget && (
+                      <div className="rounded-lg bg-blue-600 px-2.5 py-1 text-center text-[10px] font-bold text-white">
+                        Soltar aquí (posición #{visibleIdx + 1})
+                      </div>
+                    )}
+                    <div className="flex items-start gap-2.5">
+                      {filteredToursForList.length > 1 && (
+                        <div className="flex shrink-0 flex-col items-center gap-1 pt-0.5">
+                          <button
+                            type="button"
+                            onPointerDown={(e) => handleTourDragPointerDown(e, t.id, visibleIdx)}
+                            onPointerMove={handleTourDragPointerMove}
+                            onPointerUp={handleTourDragPointerEnd}
+                            onPointerCancel={handleTourDragPointerEnd}
+                            disabled={savingTourOrder}
+                            title="Arrastra para cambiar el orden en el catálogo"
+                            aria-label={`Arrastrar ${t.title} para reordenar`}
+                            className="flex h-7 w-7 items-center justify-center rounded-lg border border-slate-300 bg-slate-50 text-sm font-black text-slate-500 hover:border-blue-400 hover:bg-blue-50 hover:text-blue-700 disabled:opacity-40"
+                            style={{
+                              touchAction: 'none',
+                              cursor: isDraggingThis ? 'grabbing' : 'grab',
+                              userSelect: 'none',
+                              WebkitUserSelect: 'none',
+                            }}
+                          >
+                            ⠿
+                          </button>
+                          <div className="flex items-center gap-0.5">
+                            <button
+                              type="button"
+                              disabled={savingTourOrder || visibleIdx === 0}
+                              onClick={() => commitTourReorder(visibleIdx, visibleIdx - 1)}
+                              title="Subir una posición"
+                              aria-label={`Subir ${t.title}`}
+                              className="flex h-5 w-5 items-center justify-center rounded border border-slate-200 bg-white text-[10px] font-bold text-slate-600 hover:bg-slate-100 disabled:opacity-30"
+                            >
+                              ↑
+                            </button>
+                            <button
+                              type="button"
+                              disabled={
+                                savingTourOrder ||
+                                visibleIdx === filteredToursForList.length - 1
+                              }
+                              onClick={() => commitTourReorder(visibleIdx, visibleIdx + 1)}
+                              title="Bajar una posición"
+                              aria-label={`Bajar ${t.title}`}
+                              className="flex h-5 w-5 items-center justify-center rounded border border-slate-200 bg-white text-[10px] font-bold text-slate-600 hover:bg-slate-100 disabled:opacity-30"
+                            >
+                              ↓
+                            </button>
+                          </div>
+                        </div>
+                      )}
                       {thumbUrl && (
                         <img
                           src={thumbUrl}
@@ -4407,6 +4839,16 @@ export default function AgencyPanel({
                               Hospedaje{Number(t.hotel_stars) > 0 ? ` · ${formatHotelStars(t.hotel_stars)}` : ''}
                             </span>
                           )}
+                          {priceInfo.isConcert && (
+                            <span className="rounded-full bg-purple-100 px-2 py-0.5 text-[10px] font-bold text-purple-800">
+                              Concierto · Precio único
+                            </span>
+                          )}
+                          {priceInfo.offers3Msi && (
+                            <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-bold text-blue-800">
+                              3 MSI
+                            </span>
+                          )}
                           {priceInfo.hasMultiplePackages && (
                             <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-800">
                               {priceInfo.packages.length} paquetes
@@ -4415,9 +4857,11 @@ export default function AgencyPanel({
                         </div>
                         <p className="mt-1 text-sm font-bold text-slate-900">{t.title}</p>
                         <p className="text-slate-600">
-                          {priceInfo.hasMultiplePackages
-                            ? `Desde ${formatMXN(priceInfo.minNormalPrice)} hasta ${formatMXN(priceInfo.maxNormalPrice)}`
-                            : `Normal: ${formatMXN(priceInfo.minNormalPrice)} · Cliente: ${formatMXN(priceInfo.minClientPrice)}`}
+                          {priceInfo.isConcert
+                            ? `Precio único: ${formatMXN(priceInfo.minCardPrice)}`
+                            : priceInfo.hasMultiplePackages
+                            ? `Tarjeta: ${formatMXN(priceInfo.minCardPrice)} – ${formatMXN(priceInfo.maxCardPrice)} · Efectivo desde ${formatMXN(priceInfo.minCashPrice)}`
+                            : `Tarjeta: ${formatMXN(priceInfo.minCardPrice)} · Efectivo: ${formatMXN(priceInfo.minCashPrice)} · Cliente: ${formatMXN(priceInfo.minClientPrice)}`}
                         </p>
                         <p className="mt-0.5 text-[11px] text-slate-500">
                           {activeDatesCount} fecha(s) activa(s) de {datesOfTour.length} ·{' '}
@@ -5679,12 +6123,27 @@ export default function AgencyPanel({
                 </p>
                 <div className="space-y-2">
                   {viewPackages.map((p) => {
-                    const pkgLodging = viewHasLodging && p.includes_lodging !== false;
-                    const childP = calculateChildUnitPrice({
-                      normalPrice: p.normal_price,
+                    const viewIsConcert = tourIsConcert(viewingTour);
+                    const pkgLodging = !viewIsConcert && viewHasLodging && p.includes_lodging !== false;
+                    const childCash = calculateChildUnitPrice({
+                      cardPrice: p.card_price,
+                      cashPrice: p.cash_price,
                       clientPrice: p.client_price,
+                      cardChildPrice: p.card_child_price,
                       hasLodging: pkgLodging,
                       lodgingCostPerPerson: viewingTour.lodging_cost_per_person,
+                      paymentMethod: 'cash',
+                      isConcert: viewIsConcert,
+                    });
+                    const childCard = calculateChildUnitPrice({
+                      cardPrice: p.card_price,
+                      cashPrice: p.cash_price,
+                      clientPrice: p.client_price,
+                      cardChildPrice: p.card_child_price,
+                      hasLodging: pkgLodging,
+                      lodgingCostPerPerson: viewingTour.lodging_cost_per_person,
+                      paymentMethod: 'card',
+                      isConcert: viewIsConcert,
                     });
                     return (
                       <div
@@ -5693,7 +6152,12 @@ export default function AgencyPanel({
                       >
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="font-bold text-slate-900">{p.name}</span>
-                          {viewHasLodging && (
+                          {viewIsConcert && (
+                            <span className="rounded-full bg-purple-100 px-2 py-0.5 text-[10px] font-bold text-purple-800">
+                              Concierto
+                            </span>
+                          )}
+                          {!viewIsConcert && viewHasLodging && (
                             <span
                               className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
                                 pkgLodging
@@ -5706,10 +6170,20 @@ export default function AgencyPanel({
                           )}
                         </div>
                         <div className="flex flex-wrap gap-3 text-slate-700">
-                          <span>Normal: <strong>{formatMXN(p.normal_price)}</strong></span>
-                          <span>Cliente: <strong>{formatMXN(p.client_price)}</strong></span>
-                          <span>Niño (≤10): <strong>{formatMXN(childP)}</strong></span>
-                          <span>Anticipo: <strong>{formatMXN(p.min_deposit_per_seat)}</strong></span>
+                          {viewIsConcert ? (
+                            <>
+                              <span>Precio único: <strong>{formatMXN(p.card_price)}</strong></span>
+                              <span>Anticipo: <strong>{formatMXN(p.min_deposit_per_seat)}</strong></span>
+                            </>
+                          ) : (
+                            <>
+                              <span>Tarjeta: <strong>{formatMXN(p.card_price)}</strong></span>
+                              <span>Efectivo: <strong>{formatMXN(p.cash_price)}</strong></span>
+                              <span>Cliente: <strong>{formatMXN(p.client_price)}</strong></span>
+                              <span>Niño (Ef./Tarj.): <strong>{formatMXN(childCash)} / {formatMXN(childCard)}</strong></span>
+                              <span>Anticipo: <strong>{formatMXN(p.min_deposit_per_seat)}</strong></span>
+                            </>
+                          )}
                         </div>
                       </div>
                     );

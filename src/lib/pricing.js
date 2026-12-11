@@ -34,88 +34,260 @@ export function tourHasLodging(tour) {
   return false;
 }
 
+export function tourIsConcert(tour) {
+  if (!tour) return false;
+  if (Boolean(tour.is_concert)) return true;
+  if (Array.isArray(tour.packages) && tour.packages.some((p) => Boolean(p?.is_concert))) {
+    return true;
+  }
+  return false;
+}
+
+export function tourOffers3MSI(tour) {
+  if (!tour) return true;
+  if (tour.offers_3msi !== undefined && tour.offers_3msi !== null) {
+    return Boolean(tour.offers_3msi);
+  }
+  if (
+    Array.isArray(tour.packages) &&
+    tour.packages.length > 0 &&
+    tour.packages[0]?.offers_3msi !== undefined &&
+    tour.packages[0]?.offers_3msi !== null
+  ) {
+    return Boolean(tour.packages[0].offers_3msi);
+  }
+  return !tourIsConcert(tour);
+}
+
+export function getReservationPaymentMethod(reservation) {
+  const raw =
+    reservation?.payment_method ||
+    (Array.isArray(reservation?.package_selections)
+      ? reservation.package_selections[0]?.payment_method
+      : '') ||
+    '';
+  const norm = String(raw).trim().toLowerCase();
+  if (norm === 'card' || norm.includes('tarjet')) return 'card';
+  return 'cash';
+}
+
+export function formatPaymentMethodLabel(paymentMethod = 'cash', offers3Msi = true) {
+  const norm = String(paymentMethod || '').trim().toLowerCase();
+  if (norm === 'card' || norm.includes('tarjet')) {
+    return offers3Msi ? 'Tarjeta de crédito/débito (3 MSI)' : 'Tarjeta de crédito/débito';
+  }
+  return 'Efectivo / Transferencia / Depósito';
+}
+
 export function normalizeTourPackages(tour) {
   if (!tour) return [];
   const defaultIncludesLodging = tourHasLodging(tour);
+  const isConcert = tourIsConcert(tour);
+  const offers3Msi = tourOffers3MSI(tour);
   const rawPackages = Array.isArray(tour.packages) ? tour.packages : [];
+
   if (rawPackages.length > 0) {
     return rawPackages.map((pkg, idx) => {
-      const normalPrice = Math.max(0, Number(pkg?.normal_price ?? pkg?.price ?? 0) || 0);
-      const clientPrice = Math.max(
+      const legacyNormal = Math.max(0, Number(pkg?.normal_price ?? pkg?.price ?? 0) || 0);
+      const cardPrice = Math.max(
         0,
-        Number(pkg?.client_price ?? pkg?.normal_price ?? pkg?.price ?? 0) || 0
+        Number(
+          pkg?.card_price !== undefined && pkg?.card_price !== null && pkg?.card_price !== ''
+            ? pkg.card_price
+            : legacyNormal
+        ) || 0
       );
+      const rawCash =
+        pkg?.cash_price !== undefined && pkg?.cash_price !== null && pkg?.cash_price !== ''
+          ? Math.max(0, Number(pkg.cash_price) || 0)
+          : legacyNormal > 0
+          ? legacyNormal
+          : cardPrice;
+      const cashPrice = isConcert ? cardPrice : rawCash;
+      const rawClient =
+        pkg?.client_price !== undefined && pkg?.client_price !== null && pkg?.client_price !== ''
+          ? Math.max(0, Number(pkg.client_price) || 0)
+          : cashPrice;
+      const clientPrice = isConcert ? cardPrice : rawClient;
       const minDeposit = Math.max(0, Number(pkg?.min_deposit_per_seat ?? 0) || 0);
       const includesLodging =
+        !isConcert &&
         defaultIncludesLodging &&
         (pkg?.includes_lodging === undefined || pkg?.includes_lodging === null
           ? true
           : Boolean(pkg.includes_lodging));
+      const rawCardChild = pkg?.card_child_price;
+      const cardChildPrice =
+        includesLodging &&
+        rawCardChild !== undefined &&
+        rawCardChild !== null &&
+        rawCardChild !== ''
+          ? Math.max(0, Number(rawCardChild) || 0)
+          : null;
+
       return {
         id: String(pkg?.id || `pkg_${idx + 1}`),
-        name: String(pkg?.name || (rawPackages.length === 1 ? 'Tarifa general' : `Paquete ${idx + 1}`)).trim(),
-        normal_price: normalPrice,
+        name: String(
+          pkg?.name || (rawPackages.length === 1 ? 'Tarifa general' : `Paquete ${idx + 1}`)
+        ).trim(),
+        card_price: cardPrice,
+        cash_price: cashPrice,
+        normal_price: cardPrice,
         client_price: clientPrice,
+        card_child_price: cardChildPrice,
         min_deposit_per_seat: minDeposit,
         includes_lodging: includesLodging,
+        is_concert: isConcert,
+        offers_3msi: offers3Msi,
       };
     });
   }
 
-  const normalPrice = Math.max(0, Number(tour.normal_price ?? tour.price ?? 0) || 0);
-  const clientPrice = Math.max(
+  const legacyNormal = Math.max(0, Number(tour.normal_price ?? tour.price ?? 0) || 0);
+  const cardPrice = Math.max(
     0,
-    Number(tour.client_price ?? tour.normal_price ?? tour.price ?? 0) || 0
+    Number(
+      tour.card_price !== undefined && tour.card_price !== null && tour.card_price !== ''
+        ? tour.card_price
+        : legacyNormal
+    ) || 0
   );
+  const cashPrice = isConcert
+    ? cardPrice
+    : Math.max(
+        0,
+        Number(
+          tour.cash_price !== undefined && tour.cash_price !== null && tour.cash_price !== ''
+            ? tour.cash_price
+            : legacyNormal
+        ) || 0
+      );
+  const clientPrice = isConcert
+    ? cardPrice
+    : Math.max(
+        0,
+        Number(
+          tour.client_price !== undefined && tour.client_price !== null && tour.client_price !== ''
+            ? tour.client_price
+            : cashPrice
+        ) || 0
+      );
   const minDeposit = Math.max(0, Number(tour.min_deposit_per_seat ?? 0) || 0);
 
   return [
     {
       id: 'default',
       name: 'Tarifa general',
-      normal_price: normalPrice,
+      card_price: cardPrice,
+      cash_price: cashPrice,
+      normal_price: cardPrice,
       client_price: clientPrice,
+      card_child_price: null,
       min_deposit_per_seat: minDeposit,
-      includes_lodging: defaultIncludesLodging,
+      includes_lodging: !isConcert && defaultIncludesLodging,
+      is_concert: isConcert,
+      offers_3msi: offers3Msi,
     },
   ];
 }
 
 export function getTourDisplayPrices(tour) {
   const packages = normalizeTourPackages(tour);
+  const isConcert = tourIsConcert(tour);
+  const offers3Msi = tourOffers3MSI(tour);
   if (packages.length === 0) {
     return {
+      primaryCardPrice: 0,
+      primaryCashPrice: 0,
       primaryNormalPrice: 0,
+      minCardPrice: 0,
+      maxCardPrice: 0,
+      minCashPrice: 0,
+      maxCashPrice: 0,
       minNormalPrice: 0,
       maxNormalPrice: 0,
       minClientPrice: 0,
+      isConcert,
+      offers3Msi,
+      hasCashDiscount: false,
       hasMultiplePackages: false,
       packages: [],
     };
   }
-  const normals = packages.map((p) => p.normal_price);
+  const cards = packages.map((p) => p.card_price);
+  const cashes = packages.map((p) => p.cash_price);
   const clients = packages.map((p) => p.client_price);
+  const hasCashDiscount =
+    !isConcert && packages.some((p) => p.card_price - p.cash_price > 0.005);
+
   return {
-    primaryNormalPrice: packages[0]?.normal_price ?? Math.min(...normals),
-    minNormalPrice: Math.min(...normals),
-    maxNormalPrice: Math.max(...normals),
+    primaryCardPrice: packages[0]?.card_price ?? Math.min(...cards),
+    primaryCashPrice: packages[0]?.cash_price ?? Math.min(...cashes),
+    primaryNormalPrice: packages[0]?.card_price ?? Math.min(...cards),
+    minCardPrice: Math.min(...cards),
+    maxCardPrice: Math.max(...cards),
+    minCashPrice: Math.min(...cashes),
+    maxCashPrice: Math.max(...cashes),
+    minNormalPrice: Math.min(...cards),
+    maxNormalPrice: Math.max(...cards),
     minClientPrice: Math.min(...clients),
+    isConcert,
+    offers3Msi,
+    hasCashDiscount,
     hasMultiplePackages: packages.length > 1,
     packages,
   };
 }
 
 export function calculateChildUnitPrice({
+  cardPrice = undefined,
+  cashPrice = undefined,
   normalPrice = 0,
   clientPrice = 0,
+  cardChildPrice = null,
   hasLodging = false,
   lodgingCostPerPerson = 0,
+  paymentMethod = 'cash',
+  appliesClientPrice = false,
+  isConcert = false,
 }) {
-  const norm = Math.max(0, Number(normalPrice) || 0);
-  const cli = Math.max(0, Number(clientPrice || normalPrice) || 0);
+  const card = Math.max(
+    0,
+    Number(cardPrice !== undefined && cardPrice !== null ? cardPrice : normalPrice) || 0
+  );
+  const cash = Math.max(
+    0,
+    Number(cashPrice !== undefined && cashPrice !== null ? cashPrice : normalPrice) || 0
+  );
+  const cli = Math.max(0, Number(clientPrice || cash) || 0);
   const lodgingCost = Math.max(0, Number(lodgingCostPerPerson) || 0);
+  const isCard = String(paymentMethod || 'cash').toLowerCase() === 'card';
+
+  if (isConcert) {
+    return card;
+  }
+
   if (hasLodging) {
-    return Math.max(0, norm - lodgingCost);
+    const cashChild = Math.max(0, cash - lodgingCost);
+    const hasExplicitCardChild =
+      cardChildPrice !== null && cardChildPrice !== undefined && cardChildPrice !== '';
+    const cardChild = hasExplicitCardChild
+      ? Math.max(0, Number(cardChildPrice) || 0)
+      : Math.max(0, card - lodgingCost);
+
+    if (isCard) {
+      return appliesClientPrice ? Math.min(cardChild, cashChild) : cardChild;
+    }
+    // En efectivo con hospedaje, el piso es el precio en efectivo menos hospedaje
+    return cashChild;
+  }
+
+  // Sin hospedaje:
+  // Tarjeta sin código -> precio efectivo
+  // Tarjeta con código cliente -> baja 1 nivel a precio cliente (piso)
+  // Efectivo (con o sin código cliente) -> precio cliente (piso)
+  if (isCard) {
+    return appliesClientPrice ? Math.min(cash, cli) : cash;
   }
   return cli;
 }
@@ -167,7 +339,6 @@ export function calculateExtraLodging({
     totalPeople: peopleCount,
   });
 
-  // 1 adulto solo o 1 adulto con menores (hasta 4 personas) -> elige compartida ($0) o privada (+1 costo de hospedaje)
   if (singleAdultPolicy === 'shared_or_private') {
     const wantsPrivate = singleAdultRoomMode === 'private';
     const extraShares = wantsPrivate ? 1 : 0;
@@ -217,21 +388,32 @@ export function calculateMultiPackagePricing({
   lapInfants = 0,
   hasValidPromoCode = false,
   promoCodeObj = null,
+  paymentMethod = 'cash',
   totalPaid = 0,
   roomsCount = null,
   singleAdultRoomMode = 'shared',
 }) {
   const packages = normalizeTourPackages(tour);
-  const hasLodging = tourHasLodging(tour);
+  const isConcert = tourIsConcert(tour);
+  const offers3Msi = tourOffers3MSI(tour);
+  const hasLodging = !isConcert && tourHasLodging(tour);
   const lodgingCostPerPerson = hasLodging
     ? Math.max(0, Number(tour?.lodging_cost_per_person) || 0)
     : 0;
 
+  const effectivePaymentMethod =
+    String(paymentMethod || 'cash').toLowerCase() === 'card' ? 'card' : 'cash';
+  const isCardPayment = effectivePaymentMethod === 'card';
+
   const normalizedPromo = promoCodeObj ? normalizePromoCode(promoCodeObj) : null;
-  const appliesClientPrice = normalizedPromo
+  // En tours de concierto NO aplica descuento de precio cliente; solo descuento fijo directo
+  const appliesClientPrice = isConcert
+    ? false
+    : normalizedPromo
     ? normalizedPromo.benefit_type === 'client_price' ||
       normalizedPromo.benefit_type === 'client_plus_discount'
     : Boolean(hasValidPromoCode);
+
   const promoDiscountPerSeat =
     normalizedPromo &&
     (normalizedPromo.benefit_type === 'fixed_discount' ||
@@ -245,9 +427,11 @@ export function calculateMultiPackagePricing({
   let lodgingChildren = 0;
   let adultsSubtotal = 0;
   let childrenSubtotal = 0;
-  let regularAdultsSubtotal = 0;
-  let regularChildrenSubtotal = 0;
-  let totalAmount = 0;
+  let cardBaseAdultsSubtotal = 0;
+  let cardBaseChildrenSubtotal = 0;
+  let methodAdultsSubtotal = 0;
+  let methodChildrenSubtotal = 0;
+  let seatsSubtotal = 0;
   let minDepositTotal = 0;
 
   const lines = packages.map((pkg) => {
@@ -257,20 +441,71 @@ export function calculateMultiPackagePricing({
     const pkgSeats = pkgAdults + pkgChildren;
     const pkgIncludesLodging = hasLodging && pkg.includes_lodging !== false;
 
-    const adultUnitPrice = appliesClientPrice ? pkg.client_price : pkg.normal_price;
-    const childUnitPrice = calculateChildUnitPrice({
-      normalPrice: pkg.normal_price,
+    // 1. Tarifa base original (Tarjeta sin código)
+    const cardBaseAdultPrice = pkg.card_price;
+    const cardBaseChildPrice = calculateChildUnitPrice({
+      cardPrice: pkg.card_price,
+      cashPrice: pkg.cash_price,
       clientPrice: pkg.client_price,
+      cardChildPrice: pkg.card_child_price,
       hasLodging: pkgIncludesLodging,
       lodgingCostPerPerson,
+      paymentMethod: 'card',
+      appliesClientPrice: false,
+      isConcert,
     });
 
+    // 2. Tarifa según método de pago (antes de código de viajero)
+    const methodAdultPrice = isConcert
+      ? pkg.card_price
+      : isCardPayment
+      ? pkg.card_price
+      : pkg.cash_price;
+    const methodChildPrice = calculateChildUnitPrice({
+      cardPrice: pkg.card_price,
+      cashPrice: pkg.cash_price,
+      clientPrice: pkg.client_price,
+      cardChildPrice: pkg.card_child_price,
+      hasLodging: pkgIncludesLodging,
+      lodgingCostPerPerson,
+      paymentMethod: effectivePaymentMethod,
+      appliesClientPrice: false,
+      isConcert,
+    });
+
+    // 3. Tarifa tras aplicar nivel de código cliente (Tarjeta+Código -> Efectivo; Efectivo+Código -> Cliente)
+    const adultUnitPrice = isConcert
+      ? pkg.card_price
+      : isCardPayment
+      ? appliesClientPrice
+        ? Math.min(pkg.card_price, pkg.cash_price)
+        : pkg.card_price
+      : appliesClientPrice
+      ? Math.min(pkg.cash_price, pkg.client_price)
+      : pkg.cash_price;
+
+    const childUnitPrice = calculateChildUnitPrice({
+      cardPrice: pkg.card_price,
+      cashPrice: pkg.cash_price,
+      clientPrice: pkg.client_price,
+      cardChildPrice: pkg.card_child_price,
+      hasLodging: pkgIncludesLodging,
+      lodgingCostPerPerson,
+      paymentMethod: effectivePaymentMethod,
+      appliesClientPrice,
+      isConcert,
+    });
+
+    // 4. Tarifa final tras descuento fijo directo por asiento (aplica incluso en conciertos)
     const effectiveAdultUnitPrice = Math.max(0, adultUnitPrice - promoDiscountPerSeat);
     const effectiveChildUnitPrice = Math.max(0, childUnitPrice - promoDiscountPerSeat);
 
-    const pkgRegularAdultsSubtotal = pkgAdults * pkg.normal_price;
-    const pkgRegularChildrenSubtotal = pkgChildren * childUnitPrice;
-    const pkgRegularSubtotal = pkgRegularAdultsSubtotal + pkgRegularChildrenSubtotal;
+    const pkgCardBaseAdults = pkgAdults * cardBaseAdultPrice;
+    const pkgCardBaseChildren = pkgChildren * cardBaseChildPrice;
+    const pkgCardBaseSubtotal = pkgCardBaseAdults + pkgCardBaseChildren;
+
+    const pkgMethodAdults = pkgAdults * methodAdultPrice;
+    const pkgMethodChildren = pkgChildren * methodChildPrice;
 
     const pkgAdultsSubtotal = pkgAdults * adultUnitPrice;
     const pkgChildrenSubtotal = pkgChildren * childUnitPrice;
@@ -285,34 +520,45 @@ export function calculateMultiPackagePricing({
       lodgingAdults += pkgAdults;
       lodgingChildren += pkgChildren;
     }
-    regularAdultsSubtotal += pkgRegularAdultsSubtotal;
-    regularChildrenSubtotal += pkgRegularChildrenSubtotal;
+    cardBaseAdultsSubtotal += pkgCardBaseAdults;
+    cardBaseChildrenSubtotal += pkgCardBaseChildren;
+    methodAdultsSubtotal += pkgMethodAdults;
+    methodChildrenSubtotal += pkgMethodChildren;
     adultsSubtotal += pkgAdultsSubtotal;
     childrenSubtotal += pkgChildrenSubtotal;
-    totalAmount += pkgSubtotal;
+    seatsSubtotal += pkgSubtotal;
     minDepositTotal += pkgDeposit;
 
     return {
       package_id: pkg.id,
       package_name: pkg.name,
       includes_lodging: pkgIncludesLodging,
-      normal_price: pkg.normal_price,
+      is_concert: isConcert,
+      offers_3msi: offers3Msi,
+      card_price: pkg.card_price,
+      cash_price: pkg.cash_price,
+      normal_price: pkg.card_price,
       client_price: pkg.client_price,
+      card_child_price: pkg.card_child_price,
       min_deposit_per_seat: pkg.min_deposit_per_seat,
       adults: pkgAdults,
       children: pkgChildren,
       seats: pkgSeats,
-      regular_adult_unit_price: pkg.normal_price,
-      regular_child_unit_price: childUnitPrice,
+      card_base_adult_price: cardBaseAdultPrice,
+      card_base_child_price: cardBaseChildPrice,
+      method_adult_price: methodAdultPrice,
+      method_child_price: methodChildPrice,
+      regular_adult_unit_price: cardBaseAdultPrice,
+      regular_child_unit_price: cardBaseChildPrice,
       adult_unit_price: adultUnitPrice,
       child_unit_price: childUnitPrice,
       effective_adult_unit_price: effectiveAdultUnitPrice,
       effective_child_unit_price: effectiveChildUnitPrice,
-      has_adult_discount: pkg.normal_price - effectiveAdultUnitPrice > 0.005,
-      has_child_discount: childUnitPrice - effectiveChildUnitPrice > 0.005,
-      regular_adults_subtotal: pkgRegularAdultsSubtotal,
-      regular_children_subtotal: pkgRegularChildrenSubtotal,
-      regular_subtotal: pkgRegularSubtotal,
+      has_adult_discount: cardBaseAdultPrice - effectiveAdultUnitPrice > 0.005,
+      has_child_discount: cardBaseChildPrice - effectiveChildUnitPrice > 0.005,
+      regular_adults_subtotal: pkgCardBaseAdults,
+      regular_children_subtotal: pkgCardBaseChildren,
+      regular_subtotal: pkgCardBaseSubtotal,
       adults_subtotal: pkgAdultsSubtotal,
       children_subtotal: pkgChildrenSubtotal,
       subtotal: pkgSubtotal,
@@ -348,17 +594,18 @@ export function calculateMultiPackagePricing({
     singleAdultRoomMode,
   });
 
-  const regularSeatsSubtotal = regularAdultsSubtotal + regularChildrenSubtotal;
-  const seatsSubtotal = totalAmount;
-  const clientPriceSavings = Math.max(0, regularSeatsSubtotal - seatsSubtotal);
-  const promoDiscountTotal =
-    promoDiscountPerSeat > 0 && totalSeats > 0
-      ? Math.min(seatsSubtotal, totalSeats * promoDiscountPerSeat)
-      : 0;
-  const totalPromoSavings = clientPriceSavings + promoDiscountTotal;
-  const totalBeforePromo = regularSeatsSubtotal + extraLodging.extraLodgingAmount;
-  const grandTotal =
-    Math.max(0, seatsSubtotal - promoDiscountTotal) + extraLodging.extraLodgingAmount;
+  const cardBaseSeatsSubtotal = cardBaseAdultsSubtotal + cardBaseChildrenSubtotal;
+  const methodSeatsSubtotal = methodAdultsSubtotal + methodChildrenSubtotal;
+  const effectiveSeatsTotal = lines.reduce((sum, l) => sum + l.effective_subtotal, 0);
+
+  const cashDiscountTotal = Math.max(0, cardBaseSeatsSubtotal - methodSeatsSubtotal);
+  const clientPriceSavings = Math.max(0, methodSeatsSubtotal - seatsSubtotal);
+  const promoDiscountTotal = Math.max(0, seatsSubtotal - effectiveSeatsTotal);
+  const promoCodeSavings = clientPriceSavings + promoDiscountTotal;
+  const totalAllSavings = cashDiscountTotal + promoCodeSavings;
+
+  const totalBeforeDiscounts = cardBaseSeatsSubtotal + extraLodging.extraLodgingAmount;
+  const grandTotal = effectiveSeatsTotal + extraLodging.extraLodgingAmount;
   const effectiveMinDeposit =
     grandTotal > 0 ? Math.min(minDepositTotal, grandTotal) : minDepositTotal;
   const paid = Math.max(0, Number(totalPaid) || 0);
@@ -366,11 +613,18 @@ export function calculateMultiPackagePricing({
 
   const primaryLine = activeLines[0] || lines[0] || null;
   const primaryPkg = packages[0] || null;
+  const hasCashDiscountOption =
+    !isConcert && packages.some((p) => p.card_price - p.cash_price > 0.005);
 
   return {
     packages,
     lines,
     activeLines,
+    isConcert,
+    offers3Msi,
+    hasCashDiscountOption,
+    paymentMethod: effectivePaymentMethod,
+    paymentMethodLabel: formatPaymentMethodLabel(effectivePaymentMethod, offers3Msi),
     hasMultiplePackages: packages.length > 1,
     hasLodging,
     hasActiveLodging,
@@ -379,9 +633,13 @@ export function calculateMultiPackagePricing({
     promoDiscountPerSeat,
     promoDiscountTotal,
     clientPriceSavings,
-    totalPromoSavings,
-    regularSeatsSubtotal,
-    totalBeforePromo,
+    cashDiscountTotal,
+    promoCodeSavings,
+    totalPromoSavings: promoCodeSavings,
+    totalAllSavings,
+    regularSeatsSubtotal: cardBaseSeatsSubtotal,
+    totalBeforePromo: totalBeforeDiscounts,
+    totalBeforeDiscounts,
     adults,
     children,
     infants,
@@ -401,13 +659,15 @@ export function calculateMultiPackagePricing({
     extraRoomsCount: extraLodging.extraRoomsCount || 0,
     extraLodgingAmount: extraLodging.extraLodgingAmount,
     extraLodgingLabel: extraLodging.label,
-    normalPrice: primaryPkg?.normal_price ?? 0,
+    cardPrice: primaryPkg?.card_price ?? 0,
+    cashPrice: primaryPkg?.cash_price ?? 0,
+    normalPrice: primaryPkg?.card_price ?? 0,
     clientPrice: primaryPkg?.client_price ?? 0,
-    adultUnitPrice: primaryLine?.adult_unit_price ?? 0,
-    childUnitPrice: primaryLine?.child_unit_price ?? 0,
+    adultUnitPrice: primaryLine?.effective_adult_unit_price ?? 0,
+    childUnitPrice: primaryLine?.effective_child_unit_price ?? 0,
     adultsSubtotal,
     childrenSubtotal,
-    seatsSubtotal,
+    seatsSubtotal: effectiveSeatsTotal,
     totalAmount: grandTotal,
     minDepositTotal: effectiveMinDeposit,
     totalPaid: paid,
@@ -422,6 +682,7 @@ export function calculateReservationPricing({
   childSeats = 0,
   lapInfants = 0,
   hasValidPromoCode = false,
+  paymentMethod = 'cash',
   totalPaid = 0,
   packageCounts = null,
 }) {
@@ -431,6 +692,7 @@ export function calculateReservationPricing({
       packageCounts,
       lapInfants,
       hasValidPromoCode,
+      paymentMethod,
       totalPaid,
     });
   }
@@ -447,6 +709,7 @@ export function calculateReservationPricing({
     },
     lapInfants,
     hasValidPromoCode,
+    paymentMethod,
     totalPaid,
   });
 }
@@ -559,7 +822,6 @@ export function adjustRoomOccupancyAuto(rooms = [], targetIdx = 0, delta = 0) {
   }));
 
   if (delta > 0) {
-    // Tomar 1 persona de la habitación hermana con más ocupantes (manteniendo mínimo 1)
     let donorIdx = -1;
     let bestOcc = 1;
     for (let i = 0; i < next.length; i += 1) {
@@ -575,7 +837,6 @@ export function adjustRoomOccupancyAuto(rooms = [], targetIdx = 0, delta = 0) {
     return next;
   }
 
-  // delta < 0: pasar 1 persona a la habitación hermana con menos ocupantes (manteniendo máximo 4)
   let receiverIdx = -1;
   let lowestOcc = 4;
   for (let i = 0; i < next.length; i += 1) {
@@ -700,6 +961,7 @@ export function formatPackageSelectionsSummary(packageSelections = []) {
     })
     .join(' | ');
 }
+
 // ============================================================================
 // Códigos de viajero (vigencia, límite de lugares, tour específico y beneficios)
 // ============================================================================
@@ -707,7 +969,7 @@ export const FALLBACK_PROMO_CODES = ['CLIENTE', 'TEHUACAN10', 'VIP15'];
 
 export const PROMO_BENEFIT_OPTIONS = [
   { id: 'client_price', label: 'Precio de cliente (tarifa especial del viaje)' },
-  { id: 'fixed_discount', label: 'Descuento fijo por asiento ($ sobre precio normal)' },
+  { id: 'fixed_discount', label: 'Descuento fijo por asiento ($ directo)' },
   { id: 'client_plus_discount', label: 'Precio de cliente + descuento fijo extra por asiento ($)' },
 ];
 
@@ -853,6 +1115,16 @@ export function validatePromoCode({
       promo: matched,
       reason: `El código ${matched.code} venció el ${matched.expires_at}.`,
     };
+  }
+
+  if (tour && tourIsConcert(tour)) {
+    if (matched.benefit_type === 'client_price' || matched.discount_amount <= 0) {
+      return {
+        valid: false,
+        promo: matched,
+        reason: `En tours de concierto no aplica descuento de precio de cliente (${matched.code}). Solo aplican códigos de descuento directo.`,
+      };
+    }
   }
 
   if (matched.tour_id && tour && String(matched.tour_id) !== String(tour.id)) {

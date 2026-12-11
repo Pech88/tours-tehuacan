@@ -2,6 +2,9 @@ import { BRAND_INFO } from './supabase';
 import {
   formatMXN,
   tourHasLodging,
+  tourOffers3MSI,
+  getReservationPaymentMethod,
+  formatPaymentMethodLabel,
   formatPackageSelectionsSummary,
   formatRoomArrangementSummary,
 } from './pricing';
@@ -299,8 +302,8 @@ export function buildContractData({
       roman: 'III',
       title: 'FORMAS DE PAGO Y VALIDACIÓN DE RESERVACIÓN',
       paragraphs: [
-        'Las formas de pago aceptadas son: efectivo (directamente en domicilio de Tours Tehuacán), depósito bancario, transferencia electrónica SPEI y tarjeta de crédito o débito.',
-        'Ninguna reservación o abono se considerará confirmado hasta que Tours Tehuacán verifique el ingreso efectivo de los recursos en su cuenta bancaria. En caso de comprobantes ilegibles, duplicados o transferencias devueltas, la agencia podrá suspender o cancelar la reservación sin responsabilidad.',
+        'Las formas de pago aceptadas son: efectivo (directamente en domicilio de Tours Tehuacán), depósito bancario, transferencia electrónica SPEI y tarjeta de crédito o débito (con opción a 3 meses sin intereses en viajes participantes).',
+        'Cuando el cliente elige la modalidad de pago con tarjeta, se admiten anticipos o pago total manteniendo siempre el total contratado bajo tarifa de tarjeta. Ninguna reservación o abono se considerará confirmado hasta que Tours Tehuacán verifique el ingreso efectivo de los recursos en su cuenta bancaria. En caso de comprobantes ilegibles, duplicados o transferencias devueltas, la agencia podrá suspender o cancelar la reservación sin responsabilidad.',
       ],
     },
     {
@@ -416,7 +419,14 @@ export function buildContractData({
       totalPaid,
       remaining,
       credit,
-      paymentMethod: reservation.payment_method || 'Transferencia / Depósito',
+      paymentMethod:
+        reservation.payment_method_label ||
+        (Array.isArray(reservation.package_selections) &&
+          reservation.package_selections[0]?.payment_method_label) ||
+        formatPaymentMethodLabel(
+          getReservationPaymentMethod(reservation),
+          tour ? tourOffers3MSI(tour) : true
+        ),
       packageSummary: formatPackageSelectionsSummary(reservation.package_selections || []),
       promoCode: reservation.promo_code_used || '',
     },
@@ -797,7 +807,7 @@ export async function generateContractPdfBlob({
   y += 74;
 
   // Bloque 1: Datos del titular
-  const holderBoxH = 74;
+  const holderBoxH = 90;
   drawRoundedRect(ctx, MARGIN_X, y, CONTENT_W, holderBoxH, 7);
   ctx.fillStyle = '#f8fafc';
   ctx.fill();
@@ -835,6 +845,7 @@ export async function generateContractPdfBlob({
   drawField('CELULAR / WA:', data.holder.phone, col2X, y + 47, halfW);
   drawField('VIAJE:', data.trip.title, col1X, y + 64, halfW);
   drawField('EMERGENCIA:', data.holder.emergencyContact, col2X, y + 64, halfW);
+  drawField('MÉTODO DE PAGO:', data.totals.paymentMethod, col1X, y + 81, CONTENT_W - 20);
 
   y += holderBoxH + 8;
 

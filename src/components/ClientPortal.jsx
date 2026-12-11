@@ -6,6 +6,9 @@ import {
   normalizeTourPackages,
   getTourDisplayPrices,
   tourHasLodging,
+  tourIsConcert,
+  tourOffers3MSI,
+  formatPaymentMethodLabel,
   getDateCapacityInfo,
   isTourAvailableForCatalog,
   getSingleAdultLodgingPolicy,
@@ -24,6 +27,7 @@ import {
   generateSecureFolio,
   generateBoardingPassDataUrl,
   generateStoryShareDataUrl,
+  buildWhatsAppConfirmationUrl,
   copyTextReliable,
   downloadImageReliable,
   shareImageReliable,
@@ -38,7 +42,7 @@ import {
 const STEP_LABELS = [
   { id: 1, short: 'Viaje', title: 'Elige tu viaje' },
   { id: 2, short: 'Fecha', title: 'Fecha de salida' },
-  { id: 3, short: 'Lugares', title: 'Lugares y hospedaje' },
+  { id: 3, short: 'Lugares', title: 'Lugares y forma de pago' },
   { id: 4, short: 'Viajeros', title: 'Datos de los viajeros' },
   { id: 5, short: 'Contrato', title: 'Contrato y firma' },
   { id: 6, short: 'Pago', title: 'Pago y comprobante' },
@@ -51,6 +55,98 @@ function formatShortTourDate(isoStr) {
   const months = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
   const mIdx = Math.max(0, Math.min(11, Number(match[2]) - 1));
   return `${Number(match[3])} ${months[mIdx]} ${match[1]}`;
+}
+
+function cleanSpaces(str) {
+  return String(str || '').replace(/\s+/g, ' ').trim();
+}
+
+function joinFullName(firstName, lastName) {
+  return cleanSpaces(`${cleanSpaces(firstName)} ${cleanSpaces(lastName)}`);
+}
+
+function splitFullName(rawName) {
+  const cleaned = cleanSpaces(rawName);
+  if (!cleaned) return { firstName: '', lastName: '' };
+  const parts = cleaned.split(' ');
+  if (parts.length === 1) return { firstName: parts[0], lastName: '' };
+  if (parts.length === 2) return { firstName: parts[0], lastName: parts[1] };
+  return {
+    firstName: parts.slice(0, parts.length - 2).join(' '),
+    lastName: parts.slice(parts.length - 2).join(' '),
+  };
+}
+
+function normalizePhone10(raw) {
+  let digits = String(raw || '').replace(/\D/g, '');
+  if (digits.length === 13 && digits.startsWith('521')) {
+    digits = digits.slice(3);
+  } else if (digits.length === 12 && digits.startsWith('52')) {
+    digits = digits.slice(2);
+  }
+  return digits.slice(0, 10);
+}
+
+function splitEmergencyContact(raw) {
+  const cleaned = cleanSpaces(raw);
+  if (!cleaned) return { name: '', phone: '' };
+  const digits = cleaned.replace(/\D/g, '');
+  const phone10 = digits.length >= 10 ? normalizePhone10(digits.slice(-12)) : '';
+  const nameOnly = cleaned
+    .replace(/[+()\d\s-]{10,}/g, ' ')
+    .replace(/[\s·-]+$/g, '')
+    .replace(/^[\s·-]+/g, '')
+    .trim();
+  return { name: nameOnly, phone: phone10 };
+}
+
+function formatEmergencyContact(name, phone) {
+  const cleanName = cleanSpaces(name);
+  const cleanPhone = normalizePhone10(phone);
+  if (cleanName && cleanPhone) return `${cleanName} - ${cleanPhone}`;
+  return cleanName || cleanPhone || '';
+}
+
+const EMAIL_TYPO_DOMAINS = {
+  'gmial.com': 'gmail.com',
+  'gamil.com': 'gmail.com',
+  'gmal.com': 'gmail.com',
+  'gnail.com': 'gmail.com',
+  'gimail.com': 'gmail.com',
+  'gmail.con': 'gmail.com',
+  'gmail.cm': 'gmail.com',
+  'gmail.co': 'gmail.com',
+  'gmail.om': 'gmail.com',
+  'hotmial.com': 'hotmail.com',
+  'hotmal.com': 'hotmail.com',
+  'hotmai.com': 'hotmail.com',
+  'hotamil.com': 'hotmail.com',
+  'hotmail.con': 'hotmail.com',
+  'hotmail.cm': 'hotmail.com',
+  'outlok.com': 'outlook.com',
+  'outloo.com': 'outlook.com',
+  'outlook.con': 'outlook.com',
+  'yaho.com': 'yahoo.com',
+  'yahoo.con': 'yahoo.com',
+  'icloud.con': 'icloud.com',
+  'live.con': 'live.com',
+};
+
+function detectEmailTypo(emailStr) {
+  const clean = String(emailStr || '').trim().toLowerCase();
+  const atIdx = clean.lastIndexOf('@');
+  if (atIdx <= 0) return null;
+  const local = clean.slice(0, atIdx);
+  const domain = clean.slice(atIdx + 1);
+  if (EMAIL_TYPO_DOMAINS[domain]) {
+    return `${local}@${EMAIL_TYPO_DOMAINS[domain]}`;
+  }
+  return null;
+}
+
+function isValidEmailBasic(emailStr) {
+  const clean = String(emailStr || '').trim();
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(clean);
 }
 
 const BOOKING_DRAFT_KEY = 'tt_booking_draft_v1';
@@ -188,35 +284,93 @@ export default function ClientPortal({
   const [singleAdultRoomMode, setSingleAdultRoomMode] = useState(() =>
     hasUsableDraft && initialDraft.singleAdultRoomMode === 'private' ? 'private' : 'shared'
   );
+  const [paymentMethod, setPaymentMethod] = useState(() =>
+    hasUsableDraft && initialDraft.paymentMethod === 'card' ? 'card' : 'cash'
+  );
 
-  // Datos del titular y asistentes (SIN CURP)
-  const [holderName, setHolderName] = useState(() =>
-    hasUsableDraft ? initialDraft.holderName || '' : ''
+  // Datos del titular y asistentes (nombre y apellidos separados, SIN CURP)
+  const [holderFirstName, setHolderFirstName] = useState(() => {
+    if (!hasUsableDraft) return '';
+    if (initialDraft.holderFirstName !== undefined) return initialDraft.holderFirstName || '';
+    return splitFullName(initialDraft.holderName).firstName;
+  });
+  const [holderLastName, setHolderLastName] = useState(() => {
+    if (!hasUsableDraft) return '';
+    if (initialDraft.holderLastName !== undefined) return initialDraft.holderLastName || '';
+    return splitFullName(initialDraft.holderName).lastName;
+  });
+  const holderName = joinFullName(holderFirstName, holderLastName);
+
+  const [phone, setPhone] = useState(() =>
+    hasUsableDraft ? normalizePhone10(initialDraft.phone || '') : ''
   );
-  const [phone, setPhone] = useState(() => (hasUsableDraft ? initialDraft.phone || '' : ''));
-  const [email, setEmail] = useState(() => (hasUsableDraft ? initialDraft.email || '' : ''));
-  const [emergencyContact, setEmergencyContact] = useState(() =>
-    hasUsableDraft ? initialDraft.emergencyContact || '' : ''
+  const [email, setEmail] = useState(() =>
+    hasUsableDraft ? String(initialDraft.email || '').replace(/\s+/g, '') : ''
   );
+  const [emergencyName, setEmergencyName] = useState(() => {
+    if (!hasUsableDraft) return '';
+    if (initialDraft.emergencyName !== undefined) return initialDraft.emergencyName || '';
+    return splitEmergencyContact(initialDraft.emergencyContact).name;
+  });
+  const [emergencyPhone, setEmergencyPhone] = useState(() => {
+    if (!hasUsableDraft) return '';
+    if (initialDraft.emergencyPhone !== undefined) {
+      return normalizePhone10(initialDraft.emergencyPhone || '');
+    }
+    return splitEmergencyContact(initialDraft.emergencyContact).phone;
+  });
+  const emergencyContact = formatEmergencyContact(emergencyName, emergencyPhone);
+
   const [emailConsent, setEmailConsent] = useState(() =>
     hasUsableDraft && initialDraft.emailConsent !== undefined
       ? Boolean(initialDraft.emailConsent)
       : true
   );
-  const [attendeeNames, setAttendeeNames] = useState(() =>
-    hasUsableDraft && Array.isArray(initialDraft.attendeeNames) && initialDraft.attendeeNames.length > 0
-      ? initialDraft.attendeeNames
-      : ['']
+  const [attendeeEntries, setAttendeeEntries] = useState(() => {
+    if (
+      hasUsableDraft &&
+      Array.isArray(initialDraft.attendeeEntries) &&
+      initialDraft.attendeeEntries.length > 0
+    ) {
+      return initialDraft.attendeeEntries.map((item) => ({
+        firstName: String(item?.firstName || ''),
+        lastName: String(item?.lastName || ''),
+      }));
+    }
+    if (
+      hasUsableDraft &&
+      Array.isArray(initialDraft.attendeeNames) &&
+      initialDraft.attendeeNames.length > 0
+    ) {
+      return initialDraft.attendeeNames.map((n) => splitFullName(n));
+    }
+    return [{ firstName: '', lastName: '' }];
+  });
+  const attendeeNames = useMemo(
+    () => attendeeEntries.map((item) => joinFullName(item.firstName, item.lastName)),
+    [attendeeEntries]
   );
+
   const [attendeeAges, setAttendeeAges] = useState(() =>
     hasUsableDraft && Array.isArray(initialDraft.attendeeAges)
       ? initialDraft.attendeeAges
       : ['']
   );
-  const [lapInfantNames, setLapInfantNames] = useState(() =>
-    hasUsableDraft && Array.isArray(initialDraft.lapInfantNames)
-      ? initialDraft.lapInfantNames
-      : []
+  const [lapInfantEntries, setLapInfantEntries] = useState(() => {
+    if (hasUsableDraft && Array.isArray(initialDraft.lapInfantEntries)) {
+      return initialDraft.lapInfantEntries.map((item) => ({
+        firstName: String(item?.firstName || ''),
+        lastName: String(item?.lastName || ''),
+      }));
+    }
+    if (hasUsableDraft && Array.isArray(initialDraft.lapInfantNames)) {
+      return initialDraft.lapInfantNames.map((n) => splitFullName(n));
+    }
+    return [];
+  });
+  const lapInfantNames = useMemo(
+    () => lapInfantEntries.map((item) => joinFullName(item.firstName, item.lastName)),
+    [lapInfantEntries]
   );
   const [promoAppliedAtPaymentStep, setPromoAppliedAtPaymentStep] = useState(false);
 
@@ -441,10 +595,10 @@ export default function ClientPortal({
 
   useEffect(() => {
     if (!selectedTour) return;
-    setAttendeeNames((prev) => {
+    setAttendeeEntries((prev) => {
       const next = [...prev];
       if (next.length < totalPaidSeats) {
-        while (next.length < totalPaidSeats) next.push('');
+        while (next.length < totalPaidSeats) next.push({ firstName: '', lastName: '' });
       } else if (next.length > totalPaidSeats) {
         next.length = totalPaidSeats;
       }
@@ -464,10 +618,10 @@ export default function ClientPortal({
   useEffect(() => {
     if (!selectedTour) return;
     const targetInfants = peopleTotals.infantsCount;
-    setLapInfantNames((prev) => {
+    setLapInfantEntries((prev) => {
       const next = [...prev];
       if (next.length < targetInfants) {
-        while (next.length < targetInfants) next.push('');
+        while (next.length < targetInfants) next.push({ firstName: '', lastName: '' });
       } else if (next.length > targetInfants) {
         next.length = targetInfants;
       }
@@ -538,6 +692,7 @@ export default function ClientPortal({
         lapInfants: hasLapInfants === 'yes' ? Number(lapInfants) || 0 : 0,
         hasValidPromoCode: Boolean(appliedPromoCode),
         promoCodeObj: appliedPromoObj,
+        paymentMethod,
         totalPaid: 0,
         roomsCount: effectiveRoomsCount,
         singleAdultRoomMode,
@@ -549,6 +704,7 @@ export default function ClientPortal({
       lapInfants,
       appliedPromoCode,
       appliedPromoObj,
+      paymentMethod,
       effectiveRoomsCount,
       singleAdultRoomMode,
     ]
@@ -635,13 +791,20 @@ export default function ClientPortal({
       lapInfants,
       roomArrangement,
       singleAdultRoomMode,
+      paymentMethod,
+      holderFirstName,
+      holderLastName,
       holderName,
       phone,
       email,
+      emergencyName,
+      emergencyPhone,
       emergencyContact,
       emailConsent,
+      attendeeEntries,
       attendeeNames,
       attendeeAges,
+      lapInfantEntries,
       lapInfantNames,
       contractAccepted,
       hasSignature,
@@ -662,13 +825,20 @@ export default function ClientPortal({
     lapInfants,
     roomArrangement,
     singleAdultRoomMode,
+    paymentMethod,
+    holderFirstName,
+    holderLastName,
     holderName,
     phone,
     email,
+    emergencyName,
+    emergencyPhone,
     emergencyContact,
     emailConsent,
+    attendeeEntries,
     attendeeNames,
     attendeeAges,
+    lapInfantEntries,
     lapInfantNames,
     contractAccepted,
     hasSignature,
@@ -758,6 +928,7 @@ export default function ClientPortal({
     setHasLapInfants('no');
     setLapInfants(0);
     setSingleAdultRoomMode('shared');
+    setPaymentMethod('cash');
     setRoomArrangement(
       firstPkgHasLodging ? buildDefaultRoomArrangement(initialAdults) : []
     );
@@ -955,10 +1126,27 @@ export default function ClientPortal({
     setSignatureDataUrl('');
   };
 
-  const handleAttendeeNameChange = (index, value) => {
-    setAttendeeNames((prev) => {
+  const handleAttendeeFieldChange = (index, field, value) => {
+    setAttendeeEntries((prev) => {
       const copy = [...prev];
-      copy[index] = value;
+      const current = copy[index] || { firstName: '', lastName: '' };
+      copy[index] = { ...current, [field]: value };
+      return copy;
+    });
+  };
+
+  const handleCopyHolderToFirstAttendee = (onlyIfEmpty = false) => {
+    const cleanFirst = cleanSpaces(holderFirstName);
+    const cleanLast = cleanSpaces(holderLastName);
+    if (!cleanFirst && !cleanLast) return;
+    setAttendeeEntries((prev) => {
+      if (!prev.length) return prev;
+      const firstSlot = prev[0] || { firstName: '', lastName: '' };
+      if (onlyIfEmpty && (firstSlot.firstName.trim() || firstSlot.lastName.trim())) {
+        return prev;
+      }
+      const copy = [...prev];
+      copy[0] = { firstName: cleanFirst, lastName: cleanLast };
       return copy;
     });
   };
@@ -971,10 +1159,11 @@ export default function ClientPortal({
     });
   };
 
-  const handleLapInfantNameChange = (index, value) => {
-    setLapInfantNames((prev) => {
+  const handleLapInfantFieldChange = (index, field, value) => {
+    setLapInfantEntries((prev) => {
       const copy = [...prev];
-      copy[index] = value;
+      const current = copy[index] || { firstName: '', lastName: '' };
+      copy[index] = { ...current, [field]: value };
       return copy;
     });
   };
@@ -1097,11 +1286,19 @@ export default function ClientPortal({
         lap_infants: pricing.infants,
         attendee_names: formattedNames,
         promo_code_used: appliedPromoCode || null,
+        payment_method: paymentMethod,
+        payment_method_label: pricing.paymentMethodLabel,
         adult_unit_price: pricing.adultUnitPrice,
         child_unit_price: pricing.childUnitPrice,
         total_amount: pricing.totalAmount,
         total_paid: 0,
-        package_selections: pricing.activeLines,
+        package_selections: pricing.activeLines.map((line) => ({
+          ...line,
+          adult_unit_price: line.effective_adult_unit_price,
+          child_unit_price: line.effective_child_unit_price,
+          payment_method: paymentMethod,
+          payment_method_label: pricing.paymentMethodLabel,
+        })),
         room_arrangement: roomSummaryInfo.roomArrangementPayload,
         room_summary: roomSummaryInfo.roomSummaryText,
       },
@@ -1126,6 +1323,7 @@ export default function ClientPortal({
     totalPaidSeats,
     pricing,
     appliedPromoCode,
+    paymentMethod,
     roomSummaryInfo,
   ]);
 
@@ -1195,24 +1393,53 @@ export default function ClientPortal({
     }
 
     if (step === 4) {
-      if (!holderName.trim()) {
-        setStepError('Escribe el nombre completo del titular de la reservación.');
+      if (!cleanSpaces(holderFirstName)) {
+        setStepError('Escribe el nombre (o nombres) del titular de la reservación.');
         return;
       }
-      if (String(phone || '').replace(/\D/g, '').length < 10) {
-        setStepError('Ingresa un número de WhatsApp / teléfono válido de al menos 10 dígitos.');
+      if (!cleanSpaces(holderLastName)) {
+        setStepError('Escribe los apellidos del titular de la reservación.');
         return;
       }
-      if (!email.trim() || !email.includes('@')) {
-        setStepError('Ingresa un correo electrónico válido.');
+      const cleanPhone10 = normalizePhone10(phone);
+      if (cleanPhone10.length !== 10) {
+        setStepError('Ingresa un número de WhatsApp válido de exactamente 10 dígitos.');
         return;
       }
-      if (!emergencyContact.trim()) {
-        setStepError('Ingresa un contacto de emergencia (nombre y teléfono).');
+      const cleanEmail = String(email || '').replace(/\s+/g, '').trim();
+      if (!isValidEmailBasic(cleanEmail)) {
+        setStepError('Ingresa un correo electrónico válido (ejemplo@correo.com).');
         return;
       }
-      if (attendeeNames.some((n) => !String(n || '').trim())) {
-        setStepError('Escribe el nombre completo de cada persona que ocupará asiento.');
+      const emailSuggestion = detectEmailTypo(cleanEmail);
+      if (emailSuggestion) {
+        setStepError(
+          `Revisa tu correo electrónico: parece que quisiste escribir "${emailSuggestion}". Corrígelo antes de continuar.`
+        );
+        return;
+      }
+      if (!cleanSpaces(emergencyName)) {
+        setStepError('Escribe el nombre y parentesco de tu contacto de emergencia.');
+        return;
+      }
+      const cleanEmergency10 = normalizePhone10(emergencyPhone);
+      if (cleanEmergency10.length !== 10) {
+        setStepError('Ingresa el teléfono de tu contacto de emergencia (10 dígitos exactos).');
+        return;
+      }
+      if (cleanEmergency10 === cleanPhone10) {
+        setStepError(
+          'El teléfono de emergencia no puede ser el mismo que tu WhatsApp. Ingresa el número de alguien que no viaje contigo.'
+        );
+        return;
+      }
+      const missingAttendee = attendeeEntries.some(
+        (entry) => !cleanSpaces(entry?.firstName) || !cleanSpaces(entry?.lastName)
+      );
+      if (missingAttendee) {
+        setStepError(
+          'Escribe nombre(s) y apellidos completos de cada persona que ocupará asiento.'
+        );
         return;
       }
       const missingChildAge = attendeeSlots.some((slot, idx) => {
@@ -1226,8 +1453,15 @@ export default function ClientPortal({
         );
         return;
       }
-      if (peopleTotals.infantsCount > 0 && lapInfantNames.some((n) => !String(n || '').trim())) {
-        setStepError('Escribe el nombre completo de cada niño que viaja en piernas.');
+      const missingLapInfant =
+        peopleTotals.infantsCount > 0 &&
+        lapInfantEntries.some(
+          (entry) => !cleanSpaces(entry?.firstName) || !cleanSpaces(entry?.lastName)
+        );
+      if (missingLapInfant) {
+        setStepError(
+          'Escribe nombre(s) y apellidos completos de cada niño que viaja en piernas.'
+        );
         return;
       }
       goForwardToStep(5);
@@ -1359,10 +1593,12 @@ export default function ClientPortal({
         adults: line.adults,
         children: line.children,
         seats: line.seats,
-        adult_unit_price: line.adult_unit_price,
-        child_unit_price: line.child_unit_price,
+        adult_unit_price: line.effective_adult_unit_price,
+        child_unit_price: line.effective_child_unit_price,
         min_deposit_per_seat: line.min_deposit_per_seat,
-        subtotal: line.subtotal,
+        subtotal: line.effective_subtotal,
+        payment_method: paymentMethod,
+        payment_method_label: pricing.paymentMethodLabel,
       }));
 
       const depTime = activeDateObj?.departure_time || selectedTour.departure_time || 'Por confirmar';
@@ -1534,6 +1770,33 @@ export default function ClientPortal({
     }
   };
 
+  // Generar miniatura de Historia 9:16 automáticamente en segundo plano al confirmar reservación
+  useEffect(() => {
+    if (!confirmedBooking) return undefined;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setGeneratingStory(true);
+      try {
+        const url = await generateStoryShareDataUrl({
+          tourImageUrl: confirmedBooking.tourImgUrl || '',
+          templateUrl: ticketTemplateUrl,
+          tourTitle: confirmedBooking.tour_title,
+          departureDate: confirmedBooking.selected_departure_date,
+          transportType: confirmedBooking.transport_type || 'Autobús',
+        });
+        if (!cancelled) setStoryShareUrl(url);
+      } catch {
+        if (!cancelled) setStoryShareUrl('');
+      } finally {
+        if (!cancelled) setGeneratingStory(false);
+      }
+    }, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [confirmedBooking, ticketTemplateUrl]);
+
   const handleShareStoryNative = async () => {
     if (!storyShareUrl) return;
     await shareImageReliable(storyShareUrl, {
@@ -1584,14 +1847,17 @@ export default function ClientPortal({
     setHasLapInfants('no');
     setLapInfants(0);
     setSingleAdultRoomMode('shared');
+    setPaymentMethod('cash');
     setRoomArrangement([]);
-    setHolderName('');
+    setHolderFirstName('');
+    setHolderLastName('');
     setPhone('');
     setEmail('');
-    setEmergencyContact('');
-    setAttendeeNames(['']);
+    setEmergencyName('');
+    setEmergencyPhone('');
+    setAttendeeEntries([{ firstName: '', lastName: '' }]);
     setAttendeeAges(['']);
-    setLapInfantNames([]);
+    setLapInfantEntries([]);
     setEmailConsent(true);
     setPromoAppliedAtPaymentStep(false);
     setContractAccepted(false);
@@ -1745,44 +2011,58 @@ export default function ClientPortal({
                     Generamos una imagen especial estilo pase de abordar <strong>sin mostrar tu folio ni ningún dato privado</strong> para que la compartas con tus amigos.
                   </p>
 
-                  {!storyShareUrl ? (
-                    <button
-                      type="button"
-                      disabled={generatingStory}
-                      onClick={handleGenerateStoryAfterBooking}
-                      className="w-full rounded-xl bg-indigo-600 py-3 text-xs font-extrabold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-60"
-                      style={{ cursor: 'pointer' }}
-                    >
-                      {generatingStory
-                        ? 'Creando tu Historia...'
-                        : '✨ Generar imagen para Historia / Estado (9:16)'}
-                    </button>
-                  ) : (
-                    <div className="space-y-3">
-                      <div className="flex justify-center">
+                  <div className="flex min-h-[220px] flex-col items-center justify-center rounded-2xl bg-white/80 p-3">
+                    {generatingStory && !storyShareUrl ? (
+                      <p className="text-xs font-semibold text-indigo-700">
+                        Creando vista previa de tu Historia...
+                      </p>
+                    ) : storyShareUrl ? (
+                      <button
+                        type="button"
+                        onClick={handleDownloadStoryAfterBooking}
+                        title="Toca la imagen para guardar tu Historia"
+                        className="group flex flex-col items-center focus:outline-none"
+                        style={{ cursor: 'pointer' }}
+                      >
                         <img
                           src={storyShareUrl}
                           alt="Historia para compartir"
-                          className="tt-ticket-reveal max-h-72 w-auto rounded-2xl border border-slate-200 shadow-md"
+                          className="tt-ticket-reveal max-h-80 w-auto max-w-full rounded-2xl border border-slate-200 shadow-md transition group-hover:scale-[1.01]"
                         />
-                      </div>
-                      <div className="grid gap-2 sm:grid-cols-2">
-                        <button
-                          type="button"
-                          onClick={handleShareStoryNative}
-                          className="rounded-xl bg-indigo-600 py-2.5 text-xs font-extrabold text-white hover:bg-indigo-700"
-                        >
-                          Compartir ahora
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleDownloadStoryAfterBooking}
-                          className="rounded-xl border border-indigo-200 bg-white py-2.5 text-center text-xs font-bold text-indigo-900 hover:bg-indigo-50"
-                          style={{ cursor: 'pointer' }}
-                        >
-                          Descargar Historia (PNG)
-                        </button>
-                      </div>
+                        <span className="mt-2 text-[11px] font-bold text-indigo-700">
+                          Toca la imagen para guardar tu Historia
+                        </span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleGenerateStoryAfterBooking}
+                        className="rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-extrabold text-white hover:bg-indigo-700"
+                        style={{ cursor: 'pointer' }}
+                      >
+                        ✨ Generar vista previa de Historia
+                      </button>
+                    )}
+                  </div>
+
+                  {storyShareUrl && (
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      <button
+                        type="button"
+                        onClick={handleShareStoryNative}
+                        className="rounded-xl bg-indigo-600 py-2.5 text-xs font-extrabold text-white hover:bg-indigo-700"
+                        style={{ cursor: 'pointer' }}
+                      >
+                        Compartir / Guardar Historia
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDownloadStoryAfterBooking}
+                        className="rounded-xl border border-indigo-200 bg-white py-2.5 text-center text-xs font-bold text-indigo-900 hover:bg-indigo-50"
+                        style={{ cursor: 'pointer' }}
+                      >
+                        Descargar Historia (PNG)
+                      </button>
                     </div>
                   )}
                 </div>
@@ -2031,6 +2311,16 @@ export default function ClientPortal({
                             Con hospedaje
                           </span>
                         )}
+                        {priceInfo.isConcert && (
+                          <span className="rounded-full bg-purple-600/90 px-2.5 py-1 text-[10px] font-bold text-white backdrop-blur-sm">
+                            Concierto / Evento
+                          </span>
+                        )}
+                        {priceInfo.offers3Msi && (
+                          <span className="rounded-full bg-blue-600/90 px-2.5 py-1 text-[10px] font-bold text-white backdrop-blur-sm">
+                            Hasta 3 MSI
+                          </span>
+                        )}
                         {priceInfo.hasMultiplePackages && (
                           <span className="rounded-full bg-amber-500/95 px-2.5 py-1 text-[10px] font-extrabold text-slate-950">
                             {priceInfo.packages.length} paquetes
@@ -2060,11 +2350,20 @@ export default function ClientPortal({
                         <div className="flex items-end justify-between gap-2 border-t border-slate-100 pt-3">
                           <div>
                             <span className="text-[11px] font-bold uppercase text-slate-400">
-                              Costo
+                              {priceInfo.isConcert
+                                ? 'Costo único'
+                                : priceInfo.offers3Msi
+                                ? 'Costo (hasta 3 MSI)'
+                                : 'Costo'}
                             </span>
                             <p className="text-2xl font-black text-blue-700">
-                              {formatMXN(priceInfo.primaryNormalPrice)}
+                              {formatMXN(priceInfo.primaryCardPrice)}
                             </p>
+                            {priceInfo.hasCashDiscount && (
+                              <p className="mt-0.5 text-[11px] font-extrabold text-emerald-700">
+                                Descuento pagando en Efectivo/Transferencia
+                              </p>
+                            )}
                           </div>
                           <div className="flex flex-col items-end gap-1">
                             {showUrgentSeatsOnCard && (
@@ -2744,6 +3043,80 @@ export default function ClientPortal({
             </div>
           )}
 
+          {/* Selector de método de pago */}
+          <div className="space-y-3 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+            <div>
+              <h3 className="text-base font-black text-slate-900">
+                ¿Cómo prefieres realizar tu pago? *
+              </h3>
+              <p className="text-xs text-slate-500">
+                {pricing.hasCashDiscountOption
+                  ? 'Elige tu forma de pago: pagando en efectivo, transferencia o depósito aplica descuento especial.'
+                  : 'Elige tu forma de pago para mostrarte las instrucciones correctas al final.'}
+              </p>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setPaymentMethod('cash');
+                  setStepError('');
+                }}
+                className={`rounded-2xl border-2 p-4 text-left transition ${
+                  paymentMethod === 'cash'
+                    ? 'border-emerald-600 bg-emerald-50/50 shadow-sm'
+                    : 'border-slate-200 bg-white hover:border-slate-300'
+                }`}
+                style={{ cursor: 'pointer' }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <p className="text-sm font-black text-slate-900">
+                    Efectivo / Transferencia / Depósito
+                  </p>
+                  {pricing.hasCashDiscountOption && (
+                    <span className="rounded-full bg-emerald-600 px-2.5 py-0.5 text-[10px] font-extrabold text-white">
+                      Aplica descuento
+                    </span>
+                  )}
+                </div>
+                <p className="mt-1 text-xs text-slate-600">
+                  {pricing.hasCashDiscountOption
+                    ? 'Obtén descuento automático sobre el precio con tarjeta.'
+                    : 'Transferencia SPEI, depósito en Banorte o pago en efectivo.'}
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setPaymentMethod('card');
+                  setStepError('');
+                }}
+                className={`rounded-2xl border-2 p-4 text-left transition ${
+                  paymentMethod === 'card'
+                    ? 'border-blue-600 bg-blue-50/50 shadow-sm'
+                    : 'border-slate-200 bg-white hover:border-slate-300'
+                }`}
+                style={{ cursor: 'pointer' }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <p className="text-sm font-black text-slate-900">
+                    Tarjeta de crédito o débito
+                  </p>
+                  {pricing.offers3Msi && (
+                    <span className="rounded-full bg-blue-600 px-2.5 py-0.5 text-[10px] font-extrabold text-white">
+                      Hasta 3 MSI
+                    </span>
+                  )}
+                </div>
+                <p className="mt-1 text-xs text-slate-600">
+                  También puedes apartar con anticipo; el total se mantiene en tarifa con tarjeta.
+                </p>
+              </button>
+            </div>
+          </div>
+
           {/* Código de viajero justo antes del desglose para ver el descuento al instante */}
           <div className="space-y-3 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
             <div>
@@ -2751,7 +3124,9 @@ export default function ClientPortal({
                 ¿Tienes un código de viajero? (opcional)
               </h3>
               <p className="text-xs text-slate-500">
-                Ingrésalo aquí para aplicar tu precio especial y ver tu descuento al instante abajo.
+                {pricing.isConcert
+                  ? 'En tours de concierto solo aplican códigos de descuento directo fijo.'
+                  : 'Ingrésalo aquí para aplicar tu precio especial y ver tu descuento al instante abajo.'}
               </p>
             </div>
             <div className="flex flex-wrap gap-2">
@@ -2803,10 +3178,15 @@ export default function ClientPortal({
           {totalPaidSeats > 0 && (
             <div className="space-y-3 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-base font-black text-slate-900">Desglose de tu reservación</h3>
-                {pricing.totalPromoSavings > 0 && (
+                <div>
+                  <h3 className="text-base font-black text-slate-900">Desglose de tu reservación</h3>
+                  <p className="text-[11px] font-semibold text-slate-500">
+                    Forma de pago: {pricing.paymentMethodLabel}
+                  </p>
+                </div>
+                {pricing.totalAllSavings > 0 && (
                   <span className="rounded-full bg-emerald-100 px-3 py-1 text-xs font-extrabold text-emerald-800">
-                    🎉 ¡Ahorras {formatMXN(pricing.totalPromoSavings)}!
+                    🎉 ¡Ahorras {formatMXN(pricing.totalAllSavings)}!
                   </span>
                 )}
               </div>
@@ -2934,29 +3314,36 @@ export default function ClientPortal({
                   </div>
                 )}
 
-                {pricing.totalPromoSavings > 0 && (
+                {pricing.cashDiscountTotal > 0 && (
                   <div className="flex items-center justify-between rounded-2xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-sm font-extrabold text-emerald-800">
-                    <span>Descuento aplicado ({appliedPromoCode})</span>
-                    <span className="text-base">−{formatMXN(pricing.totalPromoSavings)}</span>
+                    <span>Descuento pago en Efectivo / Transferencia</span>
+                    <span className="text-base">−{formatMXN(pricing.cashDiscountTotal)}</span>
+                  </div>
+                )}
+
+                {pricing.promoCodeSavings > 0 && (
+                  <div className="flex items-center justify-between rounded-2xl border border-blue-200 bg-blue-50 px-3.5 py-2.5 text-sm font-extrabold text-blue-900">
+                    <span>Descuento por código ({appliedPromoCode})</span>
+                    <span className="text-base">−{formatMXN(pricing.promoCodeSavings)}</span>
                   </div>
                 )}
 
                 <div className="flex items-end justify-between border-t border-slate-200 pt-3">
                   <div>
                     <span className="block text-base font-black text-slate-900">
-                      {pricing.totalPromoSavings > 0 ? 'Nuevo total' : 'Total'} ({pricing.totalSeats}{' '}
+                      {pricing.totalAllSavings > 0 ? 'Total con descuento' : 'Total'} ({pricing.totalSeats}{' '}
                       asiento{pricing.totalSeats === 1 ? '' : 's'})
                     </span>
                   </div>
                   <div className="text-right">
-                    {pricing.totalPromoSavings > 0 && (
+                    {pricing.totalAllSavings > 0 && (
                       <span className="block text-xs font-bold text-slate-400 line-through">
-                        {formatMXN(pricing.totalBeforePromo)}
+                        {formatMXN(pricing.totalBeforeDiscounts)}
                       </span>
                     )}
                     <span
                       className={`text-xl font-black ${
-                        pricing.totalPromoSavings > 0 ? 'text-emerald-700' : 'text-slate-900'
+                        pricing.totalAllSavings > 0 ? 'text-emerald-700' : 'text-slate-900'
                       }`}
                     >
                       {formatMXN(pricing.totalAmount)}
@@ -2979,205 +3366,357 @@ export default function ClientPortal({
       {/* ==================================================================== */}
       {/* PASO 4: DATOS DE LOS VIAJEROS (SIN CURP)                             */}
       {/* ==================================================================== */}
-      {step === 4 && selectedTour && (
-        <div key="step-4" className="tt-step-enter space-y-5">
-          <div className="space-y-4 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
-            <div>
-              <h3 className="text-lg font-black text-slate-900">Datos del titular</h3>
-              <p className="text-xs text-slate-500">
-                Usaremos estos datos para tu contrato, seguro de viajero y avisos de confirmación.
-              </p>
-            </div>
+      {step === 4 && selectedTour && (() => {
+        const emailTypoSuggestion = detectEmailTypo(email);
+        const cleanPhoneLen = normalizePhone10(phone).length;
+        const cleanEmergencyLen = normalizePhone10(emergencyPhone).length;
+        const samePhoneWarning =
+          cleanPhoneLen === 10 &&
+          cleanEmergencyLen === 10 &&
+          normalizePhone10(emergencyPhone) === normalizePhone10(phone);
 
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div className="sm:col-span-2">
-                <label className="block text-xs font-extrabold text-slate-700">
-                  Nombre completo del titular *
-                </label>
-                <input
-                  type="text"
-                  value={holderName}
-                  onChange={(e) => setHolderName(e.target.value)}
-                  onBlur={() => {
-                    if (holderName.trim() && attendeeNames.length > 0 && !attendeeNames[0]?.trim()) {
-                      handleAttendeeNameChange(0, holderName.trim());
-                    }
-                  }}
-                  placeholder="Nombre y apellidos completos"
-                  className="mt-1.5 w-full rounded-xl border border-slate-300 px-4 py-3 text-sm"
-                />
-              </div>
-
+        return (
+          <div key="step-4" className="tt-step-enter space-y-5">
+            <div className="space-y-4 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
               <div>
-                <label className="block text-xs font-extrabold text-slate-700">
-                  Número de WhatsApp (10 dígitos) *
-                </label>
-                <input
-                  type="tel"
-                  value={phone}
-                  onChange={(e) => setPhone(e.target.value)}
-                  placeholder="Ej. 2381234567"
-                  className="mt-1.5 w-full rounded-xl border border-slate-300 px-4 py-3 text-sm"
-                />
-                <p className="mt-1 text-[11px] font-medium text-emerald-700">
-                  Usaremos este número para agregarte al grupo de WhatsApp del viaje.
-                </p>
-              </div>
-
-              <div>
-                <label className="block text-xs font-extrabold text-slate-700">
-                  Correo electrónico *
-                </label>
-                <input
-                  type="email"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="correo@ejemplo.com"
-                  className="mt-1.5 w-full rounded-xl border border-slate-300 px-4 py-3 text-sm"
-                />
-              </div>
-
-              <div className="sm:col-span-2">
-                <label className="flex cursor-pointer items-start gap-2.5 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs font-semibold text-slate-700">
-                  <input
-                    type="checkbox"
-                    checked={emailConsent}
-                    onChange={(e) => setEmailConsent(e.target.checked)}
-                    className="mt-0.5 h-4 w-4 shrink-0 accent-blue-600"
-                  />
-                  <span>
-                    Acepto recibir mi confirmación de reservación, contrato y promociones de{' '}
-                    <strong>{BRAND_INFO.agencyName}</strong> por correo electrónico.
-                  </span>
-                </label>
-              </div>
-
-              <div className="sm:col-span-2">
-                <label className="block text-xs font-extrabold text-slate-700">
-                  Contacto de emergencia (persona que no asiste al viaje) *
-                </label>
-                <input
-                  type="text"
-                  value={emergencyContact}
-                  onChange={(e) => setEmergencyContact(e.target.value)}
-                  placeholder="Nombre y teléfono de un familiar o contacto que no viaje contigo"
-                  className="mt-1.5 w-full rounded-xl border border-slate-300 px-4 py-3 text-sm"
-                />
-              </div>
-            </div>
-          </div>
-
-          <div className="space-y-4 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="text-base font-black text-slate-900">
-                  Nombres de las personas que viajan ({totalPaidSeats} lugar
-                  {totalPaidSeats === 1 ? '' : 'es'}) *
-                </h3>
+                <h3 className="text-lg font-black text-slate-900">Datos del titular</h3>
                 <p className="text-xs text-slate-500">
-                  Tal como aparecerán en tu lista de abordaje y contrato.
+                  Usaremos estos datos para tu contrato, seguro de viajero y avisos de confirmación.
                 </p>
               </div>
-              {holderName.trim() && attendeeNames.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => handleAttendeeNameChange(0, holderName.trim())}
-                  className="rounded-xl bg-blue-50 px-3 py-1.5 text-[11px] font-bold text-blue-700 hover:bg-blue-100"
-                >
-                  Usar titular en {attendeeSlots[0]?.label || 'Adulto 1'}
-                </button>
-              )}
-            </div>
 
-            {attendeeSlots.some((s) => s?.isChild) && (
-              <p className="rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-900">
-                La tarifa infantil aplica únicamente a menores de <strong>10 años o menos</strong>; indica la edad de cada niño para registrarla en tu contrato.
-              </p>
-            )}
-
-            <div className="grid gap-3 sm:grid-cols-2">
-              {attendeeNames.map((nameVal, idx) => {
-                const slot = attendeeSlots[idx];
-                const slotLabel = slot?.label || `Adulto ${idx + 1}`;
-                const isChildSlot = Boolean(slot?.isChild);
-                return (
-                  <div key={idx}>
-                    <label className="block text-xs font-bold text-slate-600">
-                      {slotLabel}
-                    </label>
-                    {isChildSlot ? (
-                      <div className="mt-1 flex gap-2">
-                        <input
-                          type="text"
-                          value={nameVal}
-                          onChange={(e) => handleAttendeeNameChange(idx, e.target.value)}
-                          placeholder="Nombre completo"
-                          className="min-w-0 flex-1 rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm"
-                        />
-                        <select
-                          value={attendeeAges[idx] || ''}
-                          onChange={(e) => {
-                            handleAttendeeAgeChange(idx, e.target.value);
-                            setStepError('');
-                          }}
-                          aria-label={`Edad de ${slotLabel}`}
-                          className="w-[116px] shrink-0 rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-2.5 text-xs font-bold text-slate-800 focus:border-blue-500 focus:bg-white focus:outline-none"
-                        >
-                          <option value="">Edad *</option>
-                          {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((age) => (
-                            <option key={age} value={String(age)}>
-                              {age} {age === 1 ? 'año' : 'años'}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    ) : (
-                      <input
-                        type="text"
-                        value={nameVal}
-                        onChange={(e) => handleAttendeeNameChange(idx, e.target.value)}
-                        placeholder="Nombre completo"
-                        className="mt-1 w-full rounded-xl border border-slate-300 px-4 py-2.5 text-sm"
-                      />
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-
-            {peopleTotals.infantsCount > 0 && (
-              <div className="space-y-3 border-t border-slate-100 pt-4">
+              <div className="grid gap-4 sm:grid-cols-2">
                 <div>
-                  <h4 className="text-sm font-black text-slate-900">
-                    Menor en piernas ({peopleTotals.infantsCount}) *
-                  </h4>
-                  <p className="text-xs font-semibold text-amber-700">
-                    Recuerda que esta modalidad no incluye asiento ni costos de entradas.
+                  <label className="block text-xs font-extrabold text-slate-700">
+                    Nombre(s) del titular *
+                  </label>
+                  <input
+                    type="text"
+                    autoComplete="given-name"
+                    value={holderFirstName}
+                    onChange={(e) => {
+                      setHolderFirstName(e.target.value);
+                      setStepError('');
+                    }}
+                    onBlur={() => {
+                      if (cleanSpaces(holderFirstName) && cleanSpaces(holderLastName)) {
+                        handleCopyHolderToFirstAttendee(true);
+                      }
+                    }}
+                    placeholder="Ej. María Fernanda"
+                    className="mt-1.5 w-full rounded-xl border border-slate-300 px-4 py-3 text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-extrabold text-slate-700">
+                    Apellidos del titular *
+                  </label>
+                  <input
+                    type="text"
+                    autoComplete="family-name"
+                    value={holderLastName}
+                    onChange={(e) => {
+                      setHolderLastName(e.target.value);
+                      setStepError('');
+                    }}
+                    onBlur={() => {
+                      if (cleanSpaces(holderFirstName) && cleanSpaces(holderLastName)) {
+                        handleCopyHolderToFirstAttendee(true);
+                      }
+                    }}
+                    placeholder="Ej. López Hernández"
+                    className="mt-1.5 w-full rounded-xl border border-slate-300 px-4 py-3 text-sm"
+                  />
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-extrabold text-slate-700">
+                      Número de WhatsApp (10 dígitos) *
+                    </label>
+                    <span
+                      className={`text-[11px] font-bold ${
+                        cleanPhoneLen === 10 ? 'text-emerald-700' : 'text-slate-400'
+                      }`}
+                    >
+                      {cleanPhoneLen}/10
+                    </span>
+                  </div>
+                  <input
+                    type="tel"
+                    inputMode="numeric"
+                    maxLength={14}
+                    autoComplete="tel-national"
+                    value={phone}
+                    onChange={(e) => {
+                      setPhone(normalizePhone10(e.target.value));
+                      setStepError('');
+                    }}
+                    placeholder="Ej. 2381234567"
+                    className="mt-1.5 w-full rounded-xl border border-slate-300 px-4 py-3 text-sm font-semibold tracking-wide"
+                  />
+                  <p className="mt-1 text-[11px] font-medium text-emerald-700">
+                    Usaremos este número para agregarte al grupo de WhatsApp del viaje.
                   </p>
                 </div>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  {lapInfantNames.map((infVal, idx) => (
-                    <div key={`inf-${idx}`}>
-                      <label className="block text-xs font-bold text-slate-600">
-                        {lapInfantNames.length === 1
-                          ? 'Menor en piernas'
-                          : `Menor en piernas ${idx + 1}`}
+
+                <div>
+                  <label className="block text-xs font-extrabold text-slate-700">
+                    Correo electrónico *
+                  </label>
+                  <input
+                    type="email"
+                    autoComplete="email"
+                    value={email}
+                    onChange={(e) => {
+                      setEmail(e.target.value.replace(/\s+/g, ''));
+                      setStepError('');
+                    }}
+                    placeholder="correo@ejemplo.com"
+                    className="mt-1.5 w-full rounded-xl border border-slate-300 px-4 py-3 text-sm"
+                  />
+                  {emailTypoSuggestion && (
+                    <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-950">
+                      <span>
+                        ¿Quisiste decir <strong>{emailTypoSuggestion}</strong>?
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEmail(emailTypoSuggestion);
+                          setStepError('');
+                        }}
+                        className="rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-extrabold text-white hover:bg-amber-700"
+                        style={{ cursor: 'pointer' }}
+                      >
+                        Corregir
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="flex cursor-pointer items-start gap-2.5 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs font-semibold text-slate-700">
+                    <input
+                      type="checkbox"
+                      checked={emailConsent}
+                      onChange={(e) => setEmailConsent(e.target.checked)}
+                      className="mt-0.5 h-4 w-4 shrink-0 accent-blue-600"
+                    />
+                    <span>
+                      Acepto recibir mi confirmación de reservación, contrato y promociones de{' '}
+                      <strong>{BRAND_INFO.agencyName}</strong> por correo electrónico.
+                    </span>
+                  </label>
+                </div>
+
+                <div className="sm:col-span-2 rounded-2xl border border-slate-200 bg-slate-50/80 p-4 space-y-3">
+                  <div>
+                    <p className="text-xs font-extrabold text-slate-800">
+                      Contacto de emergencia (persona que NO asiste al viaje) *
+                    </p>
+                    <p className="text-[11px] text-slate-500">
+                      Ingresa el nombre/parentesco y un teléfono distinto al tuyo.
+                    </p>
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-600">
+                        Nombre y parentesco *
                       </label>
                       <input
                         type="text"
-                        value={infVal}
-                        onChange={(e) => handleLapInfantNameChange(idx, e.target.value)}
-                        placeholder="Nombre completo"
-                        className="mt-1 w-full rounded-xl border border-slate-300 px-4 py-2.5 text-sm"
+                        value={emergencyName}
+                        onChange={(e) => {
+                          setEmergencyName(e.target.value);
+                          setStepError('');
+                        }}
+                        placeholder="Ej. Rosa Hernández (Mamá)"
+                        className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm"
                       />
                     </div>
-                  ))}
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="block text-[11px] font-bold text-slate-600">
+                          Teléfono de emergencia (10 dígitos) *
+                        </label>
+                        <span
+                          className={`text-[11px] font-bold ${
+                            samePhoneWarning
+                              ? 'text-rose-600'
+                              : cleanEmergencyLen === 10
+                              ? 'text-emerald-700'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          {cleanEmergencyLen}/10
+                        </span>
+                      </div>
+                      <input
+                        type="tel"
+                        inputMode="numeric"
+                        maxLength={14}
+                        value={emergencyPhone}
+                        onChange={(e) => {
+                          setEmergencyPhone(normalizePhone10(e.target.value));
+                          setStepError('');
+                        }}
+                        placeholder="Ej. 2389876543"
+                        className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-semibold tracking-wide"
+                      />
+                    </div>
+                  </div>
+                  {samePhoneWarning && (
+                    <p className="text-[11px] font-bold text-rose-600">
+                      Este número es igual al WhatsApp del titular. Coloca el teléfono de un familiar o contacto externo.
+                    </p>
+                  )}
                 </div>
               </div>
-            )}
+            </div>
+
+            <div className="space-y-4 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-base font-black text-slate-900">
+                    Nombres completos de las personas que viajan ({totalPaidSeats} lugar
+                    {totalPaidSeats === 1 ? '' : 'es'}) *
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Escribe nombre(s) y apellidos completos tal como aparecerán en tu lista de abordaje y contrato.
+                  </p>
+                </div>
+                {holderName && attendeeEntries.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => handleCopyHolderToFirstAttendee(false)}
+                    className="rounded-xl bg-blue-50 px-3 py-1.5 text-[11px] font-bold text-blue-700 hover:bg-blue-100"
+                    style={{ cursor: 'pointer' }}
+                  >
+                    Usar titular en {attendeeSlots[0]?.label || 'Adulto 1'}
+                  </button>
+                )}
+              </div>
+
+              {attendeeSlots.some((s) => s?.isChild) && (
+                <p className="rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-900">
+                  La tarifa infantil aplica únicamente a menores de <strong>10 años o menos</strong>; indica la edad de cada niño para registrarla en tu contrato.
+                </p>
+              )}
+
+              <div className="space-y-3">
+                {attendeeEntries.map((entry, idx) => {
+                  const slot = attendeeSlots[idx];
+                  const slotLabel = slot?.label || `Adulto ${idx + 1}`;
+                  const isChildSlot = Boolean(slot?.isChild);
+                  return (
+                    <div
+                      key={idx}
+                      className="rounded-2xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label className="text-xs font-extrabold text-slate-700">
+                          {slotLabel} *
+                        </label>
+                        {isChildSlot && (
+                          <select
+                            value={attendeeAges[idx] || ''}
+                            onChange={(e) => {
+                              handleAttendeeAgeChange(idx, e.target.value);
+                              setStepError('');
+                            }}
+                            aria-label={`Edad de ${slotLabel}`}
+                            className="rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-800 focus:border-blue-500 focus:outline-none"
+                          >
+                            <option value="">Edad *</option>
+                            {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((age) => (
+                              <option key={age} value={String(age)}>
+                                {age} {age === 1 ? 'año' : 'años'}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </div>
+                      <div className="grid gap-2.5 sm:grid-cols-2">
+                        <input
+                          type="text"
+                          value={entry?.firstName || ''}
+                          onChange={(e) => {
+                            handleAttendeeFieldChange(idx, 'firstName', e.target.value);
+                            setStepError('');
+                          }}
+                          placeholder="Nombre(s) *"
+                          className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm"
+                        />
+                        <input
+                          type="text"
+                          value={entry?.lastName || ''}
+                          onChange={(e) => {
+                            handleAttendeeFieldChange(idx, 'lastName', e.target.value);
+                            setStepError('');
+                          }}
+                          placeholder="Apellidos *"
+                          className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm"
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {peopleTotals.infantsCount > 0 && (
+                <div className="space-y-3 border-t border-slate-100 pt-4">
+                  <div>
+                    <h4 className="text-sm font-black text-slate-900">
+                      Menor en piernas ({peopleTotals.infantsCount}) *
+                    </h4>
+                    <p className="text-xs font-semibold text-amber-700">
+                      Recuerda que esta modalidad no incluye asiento ni costos de entradas.
+                    </p>
+                  </div>
+                  <div className="space-y-3">
+                    {lapInfantEntries.map((infEntry, idx) => (
+                      <div
+                        key={`inf-${idx}`}
+                        className="rounded-2xl border border-amber-200/80 bg-amber-50/40 p-3.5 space-y-2"
+                      >
+                        <label className="block text-xs font-extrabold text-slate-700">
+                          {lapInfantEntries.length === 1
+                            ? 'Menor en piernas *'
+                            : `Menor en piernas ${idx + 1} *`}
+                        </label>
+                        <div className="grid gap-2.5 sm:grid-cols-2">
+                          <input
+                            type="text"
+                            value={infEntry?.firstName || ''}
+                            onChange={(e) => {
+                              handleLapInfantFieldChange(idx, 'firstName', e.target.value);
+                              setStepError('');
+                            }}
+                            placeholder="Nombre(s) *"
+                            className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm"
+                          />
+                          <input
+                            type="text"
+                            value={infEntry?.lastName || ''}
+                            onChange={(e) => {
+                              handleLapInfantFieldChange(idx, 'lastName', e.target.value);
+                              setStepError('');
+                            }}
+                            placeholder="Apellidos *"
+                            className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm"
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* ==================================================================== */}
       {/* PASO 5: LECTURA DEL CONTRATO AUTO-LLENADO + FIRMA ELECTRÓNICA        */}
@@ -3243,6 +3782,12 @@ export default function ClientPortal({
                     {contractPreviewData.lodging.roomSummary || 'Habitación privada'}
                   </p>
                 )}
+                <p>
+                  <strong>Método de pago:</strong>{' '}
+                  <span className="font-bold text-slate-900">
+                    {contractPreviewData.totals.paymentMethod}
+                  </span>
+                </p>
                 <p>
                   <strong>Total del viaje:</strong>{' '}
                   <span className="font-black text-slate-900">
@@ -3351,12 +3896,45 @@ export default function ClientPortal({
           {/* Desglose final */}
           <div className="space-y-3 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-base font-black text-slate-900">Resumen final de pago</h3>
-              {pricing.totalPromoSavings > 0 && (
+              <div>
+                <h3 className="text-base font-black text-slate-900">Resumen final de pago</h3>
+                <p className="text-[11px] font-semibold text-slate-500">
+                  Método seleccionado: {pricing.paymentMethodLabel}
+                </p>
+              </div>
+              {pricing.totalAllSavings > 0 && (
                 <span className="rounded-full bg-emerald-100 px-3 py-1 text-xs font-extrabold text-emerald-800">
-                  🎉 ¡Ahorras {formatMXN(pricing.totalPromoSavings)}!
+                  🎉 ¡Ahorras {formatMXN(pricing.totalAllSavings)}!
                 </span>
               )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-slate-200 bg-slate-50 p-2 text-xs">
+              <span className="px-2 font-bold text-slate-600">Cambiar método:</span>
+              <button
+                type="button"
+                onClick={() => setPaymentMethod('cash')}
+                className={`rounded-xl px-3 py-1.5 font-extrabold transition ${
+                  paymentMethod === 'cash'
+                    ? 'bg-emerald-600 text-white shadow-sm'
+                    : 'bg-white text-slate-700 border border-slate-200'
+                }`}
+                style={{ cursor: 'pointer' }}
+              >
+                Efectivo / Transf.{pricing.hasCashDiscountOption ? ' (Descuento)' : ''}
+              </button>
+              <button
+                type="button"
+                onClick={() => setPaymentMethod('card')}
+                className={`rounded-xl px-3 py-1.5 font-extrabold transition ${
+                  paymentMethod === 'card'
+                    ? 'bg-blue-600 text-white shadow-sm'
+                    : 'bg-white text-slate-700 border border-slate-200'
+                }`}
+                style={{ cursor: 'pointer' }}
+              >
+                Tarjeta{pricing.offers3Msi ? ' (3 MSI)' : ''}
+              </button>
             </div>
 
             <div className="space-y-2 text-sm text-slate-700">
@@ -3476,27 +4054,34 @@ export default function ClientPortal({
                 </div>
               )}
 
-              {pricing.totalPromoSavings > 0 && (
+              {pricing.cashDiscountTotal > 0 && (
                 <div className="flex items-center justify-between rounded-2xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-sm font-extrabold text-emerald-800">
-                  <span>Descuento aplicado ({appliedPromoCode})</span>
-                  <span className="text-base">−{formatMXN(pricing.totalPromoSavings)}</span>
+                  <span>Descuento pago en Efectivo / Transferencia</span>
+                  <span className="text-base">−{formatMXN(pricing.cashDiscountTotal)}</span>
+                </div>
+              )}
+
+              {pricing.promoCodeSavings > 0 && (
+                <div className="flex items-center justify-between rounded-2xl border border-blue-200 bg-blue-50 px-3.5 py-2.5 text-sm font-extrabold text-blue-900">
+                  <span>Descuento por código ({appliedPromoCode})</span>
+                  <span className="text-base">−{formatMXN(pricing.promoCodeSavings)}</span>
                 </div>
               )}
 
               <div className="flex items-end justify-between border-t border-slate-200 pt-3">
                 <span className="text-base font-black text-slate-900">
-                  {pricing.totalPromoSavings > 0 ? 'Nuevo total' : 'Total del viaje'} ({pricing.totalSeats}{' '}
+                  {pricing.totalAllSavings > 0 ? 'Total con descuento' : 'Total del viaje'} ({pricing.totalSeats}{' '}
                   asiento{pricing.totalSeats === 1 ? '' : 's'})
                 </span>
                 <div className="text-right">
-                  {pricing.totalPromoSavings > 0 && (
+                  {pricing.totalAllSavings > 0 && (
                     <span className="block text-xs font-bold text-slate-400 line-through">
-                      {formatMXN(pricing.totalBeforePromo)}
+                      {formatMXN(pricing.totalBeforeDiscounts)}
                     </span>
                   )}
                   <span
                     className={`text-xl font-black ${
-                      pricing.totalPromoSavings > 0 ? 'text-emerald-700' : 'text-slate-900'
+                      pricing.totalAllSavings > 0 ? 'text-emerald-700' : 'text-slate-900'
                     }`}
                   >
                     {formatMXN(pricing.totalAmount)}
@@ -3573,8 +4158,50 @@ export default function ClientPortal({
             </div>
           )}
 
-          {/* Datos bancarios Banorte con copiado a prueba de fallos */}
-          {activeBankAccount && (
+          {/* Si eligió Tarjeta: botón directo a WhatsApp para solicitar link de pago */}
+          {paymentMethod === 'card' ? (
+            <div className="space-y-4 rounded-3xl border-2 border-blue-200 bg-gradient-to-br from-blue-50 via-white to-indigo-50 p-5 shadow-sm sm:p-6">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-block rounded-full bg-blue-600 px-2.5 py-0.5 text-[10px] font-extrabold text-white">
+                    Pago con Tarjeta{pricing.offers3Msi ? ' · Hasta 3 MSI' : ''}
+                  </span>
+                </div>
+                <h3 className="mt-1.5 text-base font-black text-slate-900">
+                  Solicita tu enlace de pago con tarjeta
+                </h3>
+                <p className="mt-1 text-xs leading-relaxed text-slate-600">
+                  Toca el botón de abajo para pedir por WhatsApp tu link seguro de pago con tarjeta. Puedes pagar tu anticipo mínimo (
+                  <strong>{formatMXN(pricing.minDepositTotal)}</strong>) o el total (
+                  <strong>{formatMXN(pricing.totalAmount)}</strong>); el total de tu reservación se mantiene en tarifa con tarjeta.
+                </p>
+              </div>
+
+              <a
+                href={buildWhatsAppConfirmationUrl({
+                  phone: BRAND_INFO.phone || '2381280864',
+                  message: [
+                    `Hola ${BRAND_INFO.agencyName}, solicito mi link de pago con tarjeta${pricing.offers3Msi ? ' (3 MSI)' : ''} para reservar:`,
+                    `• Titular: ${holderName || 'Cliente'}`,
+                    `• Viaje: ${selectedTour.title}${activeDateObj?.departure_date ? ` (${activeDateObj.departure_date})` : ''}`,
+                    `• Lugares: ${totalPaidSeats} asiento(s)`,
+                    `• Total tarifa tarjeta: ${formatMXN(pricing.totalAmount)}`,
+                    `• Anticipo mínimo: ${formatMXN(pricing.minDepositTotal)}`,
+                    `• Monto que deseo pagar ahora: ${formatMXN(reportedDeposit || pricing.minDepositTotal || pricing.totalAmount)}`,
+                  ].join('\n'),
+                })}
+                target="_blank"
+                rel="noreferrer"
+                className="flex w-full items-center justify-center gap-2 rounded-2xl bg-emerald-600 px-5 py-3.5 text-center text-sm font-extrabold text-white shadow-sm transition hover:bg-emerald-700"
+              >
+                <span>💳 Solicitar link de pago con tarjeta por WhatsApp →</span>
+              </a>
+
+              <div className="rounded-2xl border border-blue-200 bg-white/90 px-4 py-3 text-xs text-slate-700">
+                <strong>Siguiente paso:</strong> Una vez que realices tu pago en el enlace, regresa a esta pantalla para adjuntar tu comprobante y escribir la cantidad que abonaste aquí abajo.
+              </div>
+            </div>
+          ) : activeBankAccount && (
             <div className="space-y-3 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
               <div>
                 <span className="inline-block rounded-full bg-red-100 px-2.5 py-0.5 text-[10px] font-extrabold text-red-800">
@@ -3721,24 +4348,24 @@ export default function ClientPortal({
                   <div className="flex flex-wrap items-center gap-1.5">
                     <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
                       {totalPaidSeats > 0
-                        ? `${pricing.totalPromoSavings > 0 ? 'Nuevo total' : 'Total'} · ${totalPaidSeats} lugar${totalPaidSeats === 1 ? '' : 'es'}`
+                        ? `${pricing.totalAllSavings > 0 ? 'Total con descuento' : 'Total'} · ${totalPaidSeats} lugar${totalPaidSeats === 1 ? '' : 'es'}`
                         : 'Total'}
                     </p>
-                    {pricing.totalPromoSavings > 0 && (
+                    {pricing.totalAllSavings > 0 && (
                       <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-extrabold text-emerald-800">
-                        −{formatMXN(pricing.totalPromoSavings)}
+                        −{formatMXN(pricing.totalAllSavings)}
                       </span>
                     )}
                   </div>
                   <div className="flex flex-wrap items-baseline gap-2">
-                    {pricing.totalPromoSavings > 0 && (
+                    {pricing.totalAllSavings > 0 && (
                       <span className="text-sm font-bold text-slate-400 line-through">
-                        {formatMXN(pricing.totalBeforePromo)}
+                        {formatMXN(pricing.totalBeforeDiscounts)}
                       </span>
                     )}
                     <span
                       className={`text-xl font-black ${
-                        pricing.totalPromoSavings > 0 ? 'text-emerald-700' : 'text-slate-900'
+                        pricing.totalAllSavings > 0 ? 'text-emerald-700' : 'text-slate-900'
                       }`}
                     >
                       {formatMXN(pricing.totalAmount)}

@@ -10,7 +10,8 @@ const SOCIAL_LINKS = {
   facebook: 'https://www.facebook.com/ToursTehuacan',
   instagram: 'https://www.instagram.com/tourstehuacan/',
   tiktok: 'https://www.tiktok.com/@tourstehuacan',
-  whatsapp: 'https://wa.me/522381280864',
+  whatsapp:
+    'https://wa.me/522381280864?text=Hola%20Tours%20Tehuac%C3%A1n%2C%20me%20gustar%C3%ADa%20recibir%20informaci%C3%B3n%20sobre%20sus%20viajes%20disponibles.',
   phoneHref: 'tel:2381280864',
   phoneDisplay: '238 128 0864',
   rnt: '35211561c7dc1',
@@ -221,6 +222,14 @@ export default function ToursTehuacanApp() {
       return {};
     }
   });
+  const [tourOrder, setTourOrder] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('tt_tour_order') || '[]');
+      return Array.isArray(saved) ? saved.map((id) => String(id)) : [];
+    } catch {
+      return [];
+    }
+  });
   const [loadingData, setLoadingData] = useState(true);
 
   // Sesión de agencia con Supabase Auth
@@ -304,6 +313,20 @@ export default function ToursTehuacanApp() {
             if (parsed && typeof parsed === 'object') {
               setMediaFocalPoints(parsed);
               localStorage.setItem('tt_media_focal_points', JSON.stringify(parsed));
+            }
+          } catch {
+            // ignore malformed JSON
+          }
+        }
+
+        const orderRow = settingsRes.data.find((row) => row.key === 'tour_order');
+        if (orderRow?.value) {
+          try {
+            const parsed = JSON.parse(orderRow.value);
+            if (Array.isArray(parsed)) {
+              const cleaned = parsed.map((id) => String(id)).filter(Boolean);
+              setTourOrder(cleaned);
+              localStorage.setItem('tt_tour_order', JSON.stringify(cleaned));
             }
           } catch {
             // ignore malformed JSON
@@ -449,6 +472,12 @@ export default function ToursTehuacanApp() {
   const handleOpenCheckPortalWithQuery = (queryValue = '', mode = 'consult') => {
     const cleanFolio = String(queryValue || '').trim().toUpperCase();
     const nextMode = mode === 'abono' ? 'abono' : 'consult';
+    // Limpiar borrador anterior de consulta/abono al iniciar una entrada nueva desde un botón
+    try {
+      localStorage.removeItem(CHECK_DRAFT_KEY);
+    } catch {
+      // ignore storage errors
+    }
     // Si entra sin folio desde un botón nuevo, limpiar URL previa
     if (!cleanFolio) {
       clearUrlParamsSafe();
@@ -596,7 +625,50 @@ export default function ToursTehuacanApp() {
     return { synced: true };
   };
 
-  const activeToursCount = tours.filter((t) => isTourAvailableForCatalog(t, tourDates, reservations)).length;
+  const handleSaveTourOrder = async (nextOrderIds) => {
+    const cleaned = Array.from(
+      new Set((Array.isArray(nextOrderIds) ? nextOrderIds : []).map((id) => String(id)).filter(Boolean))
+    );
+    setTourOrder(cleaned);
+    try {
+      localStorage.setItem('tt_tour_order', JSON.stringify(cleaned));
+    } catch {
+      // ignore storage errors
+    }
+
+    const { error } = await supabase
+      .from('app_settings')
+      .upsert(
+        {
+          key: 'tour_order',
+          value: JSON.stringify(cleaned),
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'key' }
+      );
+
+    if (error) return { synced: false, error };
+    return { synced: true };
+  };
+
+  // Ordenar tours respetando tour_order (los tours nuevos no listados aún aparecen primero)
+  const orderedTours = useMemo(() => {
+    if (!Array.isArray(tourOrder) || tourOrder.length === 0) return tours;
+    const rankMap = new Map(tourOrder.map((id, idx) => [String(id), idx]));
+    const unranked = [];
+    const ranked = [];
+    tours.forEach((t) => {
+      if (rankMap.has(String(t.id))) {
+        ranked.push(t);
+      } else {
+        unranked.push(t);
+      }
+    });
+    ranked.sort((a, b) => rankMap.get(String(a.id)) - rankMap.get(String(b.id)));
+    return [...unranked, ...ranked];
+  }, [tours, tourOrder]);
+
+  const activeToursCount = orderedTours.filter((t) => isTourAvailableForCatalog(t, tourDates, reservations)).length;
 
   return (
     <div className="relative flex min-h-screen flex-col overflow-x-hidden bg-slate-50 text-slate-900">
@@ -1003,7 +1075,7 @@ export default function ToursTehuacanApp() {
             {/* ============================================================ */}
             {viewMode === 'client' && (
               <ClientPortal
-                tours={tours}
+                tours={orderedTours}
                 tourDates={tourDates}
                 reservations={reservations}
                 mediaList={mediaList}
@@ -1027,7 +1099,7 @@ export default function ToursTehuacanApp() {
               <CheckReservation
                 initialQuery={checkInitialQuery}
                 initialMode={checkInitialMode}
-                tours={tours}
+                tours={orderedTours}
                 tourDates={tourDates}
                 mediaList={mediaList}
                 activeTicketTemplateId={activeTicketTemplateId}
@@ -1101,7 +1173,7 @@ export default function ToursTehuacanApp() {
                     </div>
 
                     <AgencyPanel
-                      tours={tours}
+                      tours={orderedTours}
                       tourDates={tourDates}
                       reservations={reservations}
                       payments={payments}
@@ -1115,6 +1187,7 @@ export default function ToursTehuacanApp() {
                       onChangeActiveTicketTemplate={handleChangeActiveTicketTemplate}
                       mediaFocalPoints={mediaFocalPoints}
                       onSaveMediaFocalPoints={handleSaveMediaFocalPoints}
+                      onSaveTourOrder={handleSaveTourOrder}
                       navHistory={navHistory}
                       onRefreshAll={loadAllData}
                     />
