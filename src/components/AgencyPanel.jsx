@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { supabase, BRAND_INFO, BANK_ACCOUNTS } from '../lib/supabase';
 import {
   generateBoardingPassDataUrl,
   generateStoryShareDataUrl,
   buildReservationDirectLink,
   copyTextReliable,
+  downloadImageReliable,
 } from '../lib/ticketGenerator';
 import {
   downloadContractPdf,
@@ -608,8 +610,16 @@ export default function AgencyPanel({
 
   // Wrappers de navegación con History API real (cada apertura crea una entrada genuina)
   const openPreviewModal = (nextModal) => {
+    if (!nextModal?.url) {
+      setPreviewModal({ url: '', title: '' });
+      setPreviewZoom(1);
+      return;
+    }
     if (!previewModal.url) {
-      navHistory?.push('agency:preview', () => openPreviewModal({ url: '', title: '' }));
+      navHistory?.push('agency:preview', () => {
+        setPreviewModal({ url: '', title: '' });
+        setPreviewZoom(1);
+      });
     }
     setPreviewModal(nextModal);
     setPreviewZoom(1);
@@ -617,11 +627,24 @@ export default function AgencyPanel({
 
   const closePreviewModal = () => {
     if (navHistory) {
-      navHistory.pop('agency:preview', () => setPreviewModal({ url: '', title: '' }));
+      navHistory.pop('agency:preview', () => {
+        setPreviewModal({ url: '', title: '' });
+        setPreviewZoom(1);
+      });
     } else {
       setPreviewModal({ url: '', title: '' });
+      setPreviewZoom(1);
     }
   };
+
+  useEffect(() => {
+    if (!previewModal.url || typeof window === 'undefined') return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') closePreviewModal();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [previewModal.url]);
 
   const openViewingTour = (tourId) => {
     if (!viewingTourId) {
@@ -667,11 +690,7 @@ export default function AgencyPanel({
     navHistory?.push('agency:tab', () => {
       setActiveTab(prevTab);
       setSelectedReservationId(null);
-      if (mobileDetailOpen) {
-        closeMobileDetail();
-      } else {
-        setMobileDetailOpen(false);
-      }
+      setMobileDetailOpen(false);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     });
     setActiveTab(nextTab);
@@ -2620,17 +2639,6 @@ export default function AgencyPanel({
             >
               {downloadingContractId === res.id ? 'Generando PDF...' : 'Contrato PDF'}
             </button>
-            {res.signature_url && (
-              <button
-                type="button"
-                onClick={() => {
-                  setPreviewModal({ url: res.signature_url, title: `Firma · ${res.folio}` });
-                }}
-                className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-              >
-                Ver firma
-              </button>
-            )}
             <button
               type="button"
               disabled={busy}
@@ -4633,13 +4641,20 @@ export default function AgencyPanel({
                       </select>
                     )}
                     {liveTicketPreviewUrl && (
-                      <a
-                        href={liveTicketPreviewUrl}
-                        download="Boleto-Prueba-Tours-Tehuacan.png"
+                      <button
+                        type="button"
+                        onClick={() =>
+                          downloadImageReliable(
+                            liveTicketPreviewUrl,
+                            'Boleto-Prueba-Tours-Tehuacan.png',
+                            { shareTitle: 'Boleto de prueba · Tours Tehuacán' }
+                          )
+                        }
                         className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                        style={{ cursor: 'pointer' }}
                       >
                         Descargar prueba (PNG)
-                      </a>
+                      </button>
                     )}
                   </div>
                 </div>
@@ -5470,13 +5485,15 @@ export default function AgencyPanel({
         </div>
       )}
 
+      {typeof document !== 'undefined' && createPortal(
+        <>
       {/* Vista completa en pantalla móvil para la reservación seleccionada */}
       {isMobile && mobileDetailOpen && mobileSelectedReservation && (
         <div
           style={{
             position: 'fixed',
             inset: 0,
-            zIndex: 45,
+            zIndex: 70,
             backgroundColor: '#f1f5f9',
             overflowY: 'auto',
             WebkitOverflowScrolling: 'touch',
@@ -5552,7 +5569,7 @@ export default function AgencyPanel({
             style={{
               position: 'fixed',
               inset: 0,
-              zIndex: 55,
+              zIndex: 80,
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
@@ -5789,7 +5806,7 @@ export default function AgencyPanel({
           style={{
             position: 'fixed',
             inset: 0,
-            zIndex: 50,
+            zIndex: 85,
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
@@ -6042,20 +6059,6 @@ export default function AgencyPanel({
                 >
                   {downloadingContractId === excelDetailRes.id ? 'Generando PDF...' : 'Contrato PDF'}
                 </button>
-                {excelDetailRes.signature_url && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      openPreviewModal({
-                        url: excelDetailRes.signature_url,
-                        title: `Firma · ${excelDetailRes.folio}`,
-                      });
-                    }}
-                    className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                  >
-                    Ver firma
-                  </button>
-                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -6097,14 +6100,14 @@ export default function AgencyPanel({
         </div>
       )}
 
-      {/* Visor de comprobante (imagen o PDF) y firma */}
+      {/* Visor de comprobante o imagen (imagen o PDF) */}
       {previewModal.url && (
         <div
           onClick={closePreviewModal}
           style={{
             position: 'fixed',
             inset: 0,
-            zIndex: 60,
+            zIndex: 95,
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
@@ -6144,7 +6147,7 @@ export default function AgencyPanel({
                 <a
                   href={previewModal.url}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                   className="rounded-lg border border-slate-300 px-3 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                 >
                   Abrir aparte
@@ -6176,6 +6179,9 @@ export default function AgencyPanel({
             </div>
           </div>
         </div>
+      )}
+        </>,
+        document.body
       )}
     </div>
   );

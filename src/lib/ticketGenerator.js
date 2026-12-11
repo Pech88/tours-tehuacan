@@ -87,6 +87,177 @@ export async function copyTextReliable(rawValue) {
   }
 }
 
+function isIosDevice() {
+  if (typeof navigator === 'undefined') return false;
+  const ua = String(navigator.userAgent || '');
+  return (
+    /iPad|iPhone|iPod/i.test(ua) ||
+    (navigator.platform === 'MacIntel' && Number(navigator.maxTouchPoints) > 1)
+  );
+}
+
+function dataUrlToBlobSync(dataUrl) {
+  const raw = String(dataUrl || '').trim();
+  const parts = raw.split(',');
+  if (parts.length < 2) return null;
+  const mimeMatch = parts[0].match(/data:([^;]+);base64/i);
+  const mime = mimeMatch ? mimeMatch[1] : 'image/png';
+  const binary = atob(parts[1]);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mime });
+}
+
+function triggerBlobDownload(blob, filename) {
+  if (!blob || typeof document === 'undefined') return false;
+  const blobUrl = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement('a');
+    link.href = blobUrl;
+    link.download = filename || 'imagen.png';
+    link.rel = 'noopener';
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(() => {
+      try {
+        URL.revokeObjectURL(blobUrl);
+      } catch {
+        // ignore
+      }
+    }, 60000);
+    return true;
+  } catch {
+    try {
+      window.open(blobUrl, '_blank', 'noopener,noreferrer');
+    } catch {
+      // ignore
+    }
+    return false;
+  }
+}
+
+/**
+ * Descarga imágenes generadas en Canvas (data:image/...) de forma confiable en iOS Safari,
+ * Android y PC. En iOS evita el error del diálogo "data:" abriendo la hoja nativa para
+ * "Guardar imagen" en Fotos (o usando Blob URL como respaldo).
+ */
+export async function downloadImageReliable(
+  imageUrl,
+  filename = 'Tours-Tehuacan.png',
+  { preferShareOnIos = true, shareTitle = '' } = {}
+) {
+  const raw = String(imageUrl || '').trim();
+  if (!raw || typeof window === 'undefined') return false;
+
+  let blob = null;
+  try {
+    if (raw.startsWith('data:')) {
+      blob = dataUrlToBlobSync(raw);
+    } else {
+      const res = await fetch(raw);
+      blob = await res.blob();
+    }
+  } catch {
+    blob = null;
+  }
+
+  if (
+    blob &&
+    preferShareOnIos &&
+    isIosDevice() &&
+    typeof navigator !== 'undefined' &&
+    typeof navigator.share === 'function' &&
+    typeof navigator.canShare === 'function' &&
+    typeof File !== 'undefined'
+  ) {
+    try {
+      const file = new File([blob], filename, { type: blob.type || 'image/png' });
+      if (navigator.canShare({ files: [file] })) {
+        await navigator.share({
+          files: [file],
+          title: shareTitle || filename,
+        });
+        return true;
+      }
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        return false;
+      }
+      // Si falla compartir en iOS, continuar al respaldo con Blob URL
+    }
+  }
+
+  if (blob) {
+    return triggerBlobDownload(blob, filename);
+  }
+
+  // Respaldo final si no se pudo construir Blob
+  const link = document.createElement('a');
+  link.href = raw;
+  link.download = filename;
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  return true;
+}
+
+/**
+ * Comparte una imagen generada en Canvas usando la hoja nativa del celular (iOS/Android)
+ * sin perder la activación de gesto del usuario, con respaldo a descarga por Blob URL.
+ */
+export async function shareImageReliable(
+  imageUrl,
+  { filename = 'Historia-Tours-Tehuacan.png', title = '', text = '' } = {}
+) {
+  const raw = String(imageUrl || '').trim();
+  if (!raw || typeof window === 'undefined') return false;
+
+  let blob = null;
+  try {
+    if (raw.startsWith('data:')) {
+      blob = dataUrlToBlobSync(raw);
+    } else {
+      const res = await fetch(raw);
+      blob = await res.blob();
+    }
+  } catch {
+    blob = null;
+  }
+
+  if (
+    blob &&
+    typeof navigator !== 'undefined' &&
+    typeof navigator.share === 'function' &&
+    typeof navigator.canShare === 'function' &&
+    typeof File !== 'undefined'
+  ) {
+    try {
+      const file = new File([blob], filename, { type: blob.type || 'image/png' });
+      if (navigator.canShare({ files: [file] })) {
+        const shareData = { files: [file] };
+        if (title) shareData.title = title;
+        if (text) shareData.text = text;
+        await navigator.share(shareData);
+        return true;
+      }
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        return false;
+      }
+    }
+  }
+
+  return downloadImageReliable(raw, filename, {
+    preferShareOnIos: false,
+    shareTitle: title || filename,
+  });
+}
+
 // ============================================================================
 // 2. Mensajes de confirmación (WhatsApp y Correo) con Folio + Enlace directo
 // ============================================================================

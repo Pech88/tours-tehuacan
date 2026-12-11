@@ -25,6 +25,8 @@ import {
   generateBoardingPassDataUrl,
   generateStoryShareDataUrl,
   copyTextReliable,
+  downloadImageReliable,
+  shareImageReliable,
 } from '../lib/ticketGenerator';
 import {
   buildContractData,
@@ -1497,12 +1499,22 @@ export default function ClientPortal({
     }
   };
 
-  const handleDownloadConfirmedPass = () => {
+  const handleDownloadConfirmedPass = async () => {
     if (!boardingPassUrl || !confirmedBooking) return;
-    const link = document.createElement('a');
-    link.href = boardingPassUrl;
-    link.download = `Pase-Abordar-${confirmedBooking.folio}.png`;
-    link.click();
+    await downloadImageReliable(
+      boardingPassUrl,
+      `Pase-Abordar-${confirmedBooking.folio}.png`,
+      { shareTitle: `Pase de Abordar ${confirmedBooking.folio}` }
+    );
+  };
+
+  const handleDownloadStoryAfterBooking = async () => {
+    if (!storyShareUrl || !confirmedBooking) return;
+    await downloadImageReliable(
+      storyShareUrl,
+      `Historia-${confirmedBooking.folio}.png`,
+      { shareTitle: 'Historia de viaje · Tours Tehuacán' }
+    );
   };
 
   const handleGenerateStoryAfterBooking = async () => {
@@ -1524,27 +1536,11 @@ export default function ClientPortal({
 
   const handleShareStoryNative = async () => {
     if (!storyShareUrl) return;
-    try {
-      if (navigator.share && navigator.canShare) {
-        const res = await fetch(storyShareUrl);
-        const blob = await res.blob();
-        const file = new File([blob], 'Mi-Viaje-Tours-Tehuacan.png', { type: 'image/png' });
-        if (navigator.canShare({ files: [file] })) {
-          await navigator.share({
-            files: [file],
-            title: '¡Nos vamos de viaje con Tours Tehuacán!',
-            text: `¡Nos vamos a ${confirmedBooking?.tour_title || 'un gran destino'} con Tours Tehuacán!`,
-          });
-          return;
-        }
-      }
-    } catch {
-      // Fallback a descarga directa
-    }
-    const link = document.createElement('a');
-    link.href = storyShareUrl;
-    link.download = `Historia-${confirmedBooking?.folio || 'Viaje'}.png`;
-    link.click();
+    await shareImageReliable(storyShareUrl, {
+      filename: `Historia-${confirmedBooking?.folio || 'Viaje'}.png`,
+      title: '¡Nos vamos de viaje con Tours Tehuacán!',
+      text: `¡Nos vamos a ${confirmedBooking?.tour_title || 'un gran destino'} con Tours Tehuacán!`,
+    });
   };
 
   const handleDownloadConfirmedContract = async () => {
@@ -1725,13 +1721,14 @@ export default function ClientPortal({
                   </div>
                 )}
                 {boardingPassUrl && (
-                  <a
-                    href={boardingPassUrl}
-                    download={`Pase-Abordar-${confirmedBooking.folio}.png`}
+                  <button
+                    type="button"
+                    onClick={handleDownloadConfirmedPass}
                     className="block w-full rounded-xl bg-blue-600 px-4 py-3 text-center text-xs font-extrabold text-white shadow-sm hover:bg-blue-700"
+                    style={{ cursor: 'pointer' }}
                   >
                     Descargar Pase de Abordar (PNG)
-                  </a>
+                  </button>
                 )}
               </div>
 
@@ -1777,13 +1774,14 @@ export default function ClientPortal({
                         >
                           Compartir ahora
                         </button>
-                        <a
-                          href={storyShareUrl}
-                          download={`Historia-${confirmedBooking.folio}.png`}
+                        <button
+                          type="button"
+                          onClick={handleDownloadStoryAfterBooking}
                           className="rounded-xl border border-indigo-200 bg-white py-2.5 text-center text-xs font-bold text-indigo-900 hover:bg-indigo-50"
+                          style={{ cursor: 'pointer' }}
                         >
                           Descargar Historia (PNG)
-                        </a>
+                        </button>
                       </div>
                     </div>
                   )}
