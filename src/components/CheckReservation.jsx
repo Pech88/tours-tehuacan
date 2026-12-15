@@ -3,12 +3,25 @@ import { createPortal } from 'react-dom';
 import { supabase, BRAND_INFO, getBankAccountById } from '../lib/supabase';
 import {
   calculateReservationPricing,
+  calculateMultiPackagePricing,
+  calculateExtraLodging,
   formatMXN,
+  normalizeTourPackages,
+  tourHasLodging,
   tourOffers3MSI,
   getReservationPaymentMethod,
   formatPaymentMethodLabel,
+  getDateCapacityInfo,
+  getSingleAdultLodgingPolicy,
+  buildDefaultRoomArrangement,
+  rebalanceRoomsForCount,
+  canAdjustRoomOccupancy,
+  adjustRoomOccupancyAuto,
+  validateRoomArrangement,
+  getRoomTypeLabel,
   formatPackageSelectionsSummary,
   formatRoomArrangementSummary,
+  normalizePromoCode,
 } from '../lib/pricing';
 import {
   generateBoardingPassDataUrl,
@@ -192,6 +205,8 @@ export default function CheckReservation({
   initialMode = 'consult', // 'consult' | 'abono'
   tours = [],
   tourDates = [],
+  reservations = [],
+  promoCodes = [],
   mediaList = [],
   activeTicketTemplateId = '',
   activeBankAccountId = 'maria',
@@ -249,6 +264,15 @@ export default function CheckReservation({
   const [savingChanges, setSavingChanges] = useState(false);
   const [saveMessage, setSaveMessage] = useState('');
   const [saveError, setSaveError] = useState('');
+  const [lastAddedSeatsSaved, setLastAddedSeatsSaved] = useState(0);
+
+  // Estados para agregar más personas y reacomodar habitaciones respetando tarifas originales
+  const [addedPackageCounts, setAddedPackageCounts] = useState({});
+  const [addedLapInfants, setAddedLapInfants] = useState(0);
+  const [addedAttendeeEntries, setAddedAttendeeEntries] = useState([]);
+  const [addedLapEntries, setAddedLapEntries] = useState([]);
+  const [editRoomArrangement, setEditRoomArrangement] = useState([]);
+  const [editSingleAdultRoomMode, setEditSingleAdultRoomMode] = useState('shared');
 
   // Envío de nuevo abono
   const [abonoAmount, setAbonoAmount] = useState(() =>
@@ -472,6 +496,28 @@ export default function CheckReservation({
       setEditDirty(false);
     }
 
+    setAddedPackageCounts({});
+    setAddedLapInfants(0);
+    setAddedAttendeeEntries([]);
+    setAddedLapEntries([]);
+    setLastAddedSeatsSaved(0);
+    if (Array.isArray(res.room_arrangement) && res.room_arrangement.length > 0) {
+      setEditRoomArrangement(
+        res.room_arrangement.map((r, idx) => ({
+          room_number: idx + 1,
+          occupancy: Number(r?.occupancy) || 1,
+          mode: r?.mode || 'private',
+          notes: String(r?.notes || ''),
+        }))
+      );
+      setEditSingleAdultRoomMode(res.room_arrangement[0]?.mode === 'private' ? 'private' : 'shared');
+    } else {
+      setEditRoomArrangement([]);
+      setEditSingleAdultRoomMode(
+        String(res.room_summary || '').toLowerCase().includes('exclusiva') ? 'private' : 'shared'
+      );
+    }
+
     setSaveMessage('');
     setSaveError('');
     setAbonoSuccess(null);
@@ -611,6 +657,562 @@ export default function CheckReservation({
   const departureDateVal =
     selectedReservation?.selected_departure_date || selectedReservation?.departure_date || '';
   const tripConcluded = isPastDate(departureDateVal);
+
+  // ============================================================================
+  // LÓGICA PARA AGREGAR PERSONAS Y REACOMODAR HABITACIONES (RESPETANDO TARIFAS)
+  // ============================================================================
+  const dateCapacityInfo = useMemo(() => {
+    if (!linkedDate) {
+      return { totalSeats: 0, occupiedSeats: 0, availableSeats: null, hasLimit: false, isSoldOut: false };
+    }
+    return getDateCapacityInfo(linkedDate, reservations);
+  }, [linkedDate, reservations]);
+
+  const effectiveEditTour = useMemo(() => {
+    if (linkedTour) return linkedTour;
+    if (!selectedReservation) return null;
+    const savedPkgs = Array.isArray(selectedReservation.package_selections)
+      ? selectedReservation.package_selections
+      : [];
+    const fallbackAdult = Number(selectedReservation.adult_unit_price) || 0;
+    const fallbackChild = Number(selectedReservation.child_unit_price) || fallbackAdult;
+    const hasLodge = Boolean(
+      selectedReservation.hotel_name ||
+        selectedReservation.room_summary ||
+        (Array.isArray(selectedReservation.room_arrangement) &&
+          selectedReservation.room_arrangement.length > 0)
+    );
+    return {
+      id: selectedReservation.tour_id || 'virtual',
+      title: selectedReservation.tour_title || 'Viaje',
+      has_lodging: hasLodge,
+      lodging_cost_per_person: 0,
+      normal_price: fallbackAdult,
+      client_price: fallbackChild,
+      packages:
+        savedPkgs.length > 0
+          ? savedPkgs.map((p, idx) => ({
+              id: String(p.package_id || `pkg_${idx + 1}`),
+              name: p.package_name || 'Tarifa general',
+              card_price: Number(p.adult_unit_price) || fallbackAdult,
+              cash_price: Number(p.adult_unit_price) || fallbackAdult,
+              client_price: Number(p.child_unit_price || p.adult_unit_price) || fallbackChild,
+              min_deposit_per_seat: Number(p.min_deposit_per_seat) || 0,
+              includes_lodging: p.includes_lodging !== false && hasLodge,
+            }))
+          : [
+              {
+                id: 'default',
+                name: 'Tarifa general',
+                card_price: fallbackAdult,
+                cash_price: fallbackAdult,
+                client_price: fallbackChild,
+                min_deposit_per_seat: 0,
+                includes_lodging: hasLodge,
+              },
+            ],
+    };
+  }, [linkedTour, selectedReservation]);
+
+  const editTourPackages = useMemo(
+    () => normalizeTourPackages(effectiveEditTour),
+    [effectiveEditTour]
+  );
+  const editTourHasMultiplePackages = editTourPackages.length > 1;
+  const editTourHasLodging = useMemo(
+    () => tourHasLodging(effectiveEditTour),
+    [effectiveEditTour]
+  );
+
+  const originalPaymentMethod = useMemo(
+    () => getReservationPaymentMethod(selectedReservation),
+    [selectedReservation]
+  );
+
+  const originalPromoCode = useMemo(
+    () => String(selectedReservation?.promo_code_used || '').trim().toUpperCase(),
+    [selectedReservation]
+  );
+
+  // Respetar el código de descuento original aunque haya vencido o esté pausado hoy
+  const originalPromoObj = useMemo(() => {
+    if (!originalPromoCode) return null;
+    const found = (Array.isArray(promoCodes) ? promoCodes : []).find(
+      (c) => String(c?.code || '').trim().toUpperCase() === originalPromoCode
+    );
+    if (found) {
+      return normalizePromoCode({ ...found, is_active: true });
+    }
+    return normalizePromoCode({
+      code: originalPromoCode,
+      benefit_type: 'client_price',
+      discount_amount: 0,
+      is_active: true,
+    });
+  }, [originalPromoCode, promoCodes]);
+
+  const origPackageMap = useMemo(() => {
+    const counts = {};
+    const savedUnitMap = {};
+    editTourPackages.forEach((pkg) => {
+      counts[pkg.id] = { adults: 0, children: 0 };
+    });
+    if (!selectedReservation || editTourPackages.length === 0) {
+      return { counts, savedUnitMap };
+    }
+
+    const savedPkgs = Array.isArray(selectedReservation.package_selections)
+      ? selectedReservation.package_selections
+      : [];
+
+    if (savedPkgs.length > 0) {
+      savedPkgs.forEach((sp) => {
+        let matchPkg =
+          editTourPackages.find((p) => String(p.id) === String(sp.package_id)) ||
+          editTourPackages.find(
+            (p) =>
+              String(p.name || '').trim().toLowerCase() ===
+              String(sp.package_name || '').trim().toLowerCase()
+          );
+        if (!matchPkg && editTourPackages.length === 1) {
+          matchPkg = editTourPackages[0];
+        }
+        if (matchPkg) {
+          const a = Math.max(0, Number(sp.adults) || 0);
+          const c = Math.max(0, Number(sp.children) || 0);
+          counts[matchPkg.id] = {
+            adults: (counts[matchPkg.id]?.adults || 0) + a,
+            children: (counts[matchPkg.id]?.children || 0) + c,
+          };
+          savedUnitMap[matchPkg.id] = {
+            adult_unit_price: a > 0 && Number(sp.adult_unit_price) > 0 ? Number(sp.adult_unit_price) : null,
+            child_unit_price: c > 0 && Number(sp.child_unit_price) > 0 ? Number(sp.child_unit_price) : null,
+          };
+        }
+      });
+    } else {
+      const firstId = editTourPackages[0].id;
+      const origA = Math.max(
+        0,
+        Number(selectedReservation.adult_seats ?? selectedReservation.seats ?? 1) || 0
+      );
+      const origC = Math.max(0, Number(selectedReservation.child_seats) || 0);
+      counts[firstId] = { adults: origA, children: origC };
+      savedUnitMap[firstId] = {
+        adult_unit_price:
+          origA > 0 && Number(selectedReservation.adult_unit_price) > 0
+            ? Number(selectedReservation.adult_unit_price)
+            : null,
+        child_unit_price:
+          origC > 0 && Number(selectedReservation.child_unit_price) > 0
+            ? Number(selectedReservation.child_unit_price)
+            : null,
+      };
+    }
+
+    return { counts, savedUnitMap };
+  }, [selectedReservation, editTourPackages]);
+
+  const origLapInfants = Math.max(0, Number(selectedReservation?.lap_infants) || 0);
+
+  const combinedPackageCounts = useMemo(() => {
+    const out = {};
+    editTourPackages.forEach((pkg) => {
+      const orig = origPackageMap.counts[pkg.id] || { adults: 0, children: 0 };
+      const add = addedPackageCounts[pkg.id] || { adults: 0, children: 0 };
+      out[pkg.id] = {
+        adults: orig.adults + Math.max(0, Number(add.adults) || 0),
+        children: orig.children + Math.max(0, Number(add.children) || 0),
+      };
+    });
+    return out;
+  }, [editTourPackages, origPackageMap.counts, addedPackageCounts]);
+
+  const editPeopleTotals = useMemo(() => {
+    let origAdults = 0;
+    let origChildren = 0;
+    let origLodgingAdults = 0;
+    let origLodgingChildren = 0;
+    let addAdults = 0;
+    let addChildren = 0;
+    let newLodgingAdults = 0;
+    let newLodgingChildren = 0;
+
+    editTourPackages.forEach((pkg) => {
+      const orig = origPackageMap.counts[pkg.id] || { adults: 0, children: 0 };
+      const add = addedPackageCounts[pkg.id] || { adults: 0, children: 0 };
+      const aAdd = Math.max(0, Number(add.adults) || 0);
+      const cAdd = Math.max(0, Number(add.children) || 0);
+      origAdults += orig.adults;
+      origChildren += orig.children;
+      addAdults += aAdd;
+      addChildren += cAdd;
+      if (editTourHasLodging && pkg.includes_lodging !== false) {
+        origLodgingAdults += orig.adults;
+        origLodgingChildren += orig.children;
+        newLodgingAdults += orig.adults + aAdd;
+        newLodgingChildren += orig.children + cAdd;
+      }
+    });
+
+    const totalAdults = origAdults + addAdults;
+    const totalChildren = origChildren + addChildren;
+    const totalPaidSeats = totalAdults + totalChildren;
+    const addedPaidSeats = addAdults + addChildren;
+    const totalLapInfants = origLapInfants + Math.max(0, Number(addedLapInfants) || 0);
+
+    const origLodgingSeats = origLodgingAdults + origLodgingChildren;
+    const origHasLodging = editTourHasLodging && origLodgingSeats > 0;
+    const origLodgingPeople = origHasLodging ? origLodgingSeats + origLapInfants : 0;
+
+    const newLodgingSeats = newLodgingAdults + newLodgingChildren;
+    const newHasLodging = editTourHasLodging && newLodgingSeats > 0;
+    const newLodgingPeople = newHasLodging ? newLodgingSeats + totalLapInfants : 0;
+
+    return {
+      origAdults,
+      origChildren,
+      addAdults,
+      addChildren,
+      addedPaidSeats,
+      totalAdults,
+      totalChildren,
+      totalPaidSeats,
+      totalLapInfants,
+      origLodgingAdults,
+      origLodgingChildren,
+      origHasLodging,
+      origLodgingPeople,
+      newLodgingAdults,
+      newLodgingChildren,
+      newHasLodging,
+      newLodgingPeople,
+    };
+  }, [
+    editTourPackages,
+    origPackageMap.counts,
+    addedPackageCounts,
+    editTourHasLodging,
+    origLapInfants,
+    addedLapInfants,
+  ]);
+
+  const editSingleAdultPolicy = useMemo(
+    () =>
+      getSingleAdultLodgingPolicy({
+        hasLodging: editPeopleTotals.newHasLodging,
+        adults: editPeopleTotals.newLodgingAdults,
+        totalPeople: editPeopleTotals.newLodgingPeople,
+      }),
+    [
+      editPeopleTotals.newHasLodging,
+      editPeopleTotals.newLodgingAdults,
+      editPeopleTotals.newLodgingPeople,
+    ]
+  );
+
+  // Sincronizar automáticamente las habitaciones cuando cambia el total de personas con hospedaje
+  useEffect(() => {
+    if (!selectedReservation) return;
+    if (!editPeopleTotals.newHasLodging) {
+      setEditRoomArrangement([]);
+      return;
+    }
+    if (editSingleAdultPolicy) {
+      return;
+    }
+    setEditRoomArrangement((prev) => {
+      const check = validateRoomArrangement(
+        prev,
+        editPeopleTotals.newLodgingPeople,
+        editPeopleTotals.newLodgingAdults
+      );
+      if (check.valid) return prev;
+      return buildDefaultRoomArrangement(editPeopleTotals.newLodgingPeople);
+    });
+  }, [
+    selectedReservation?.id,
+    editPeopleTotals.newHasLodging,
+    editSingleAdultPolicy,
+    editPeopleTotals.newLodgingPeople,
+    editPeopleTotals.newLodgingAdults,
+  ]);
+
+  const editRoomValidation = useMemo(() => {
+    if (!editPeopleTotals.newHasLodging) {
+      return { valid: true, assignedPeople: 0, minRooms: 0, maxRooms: 0, error: '' };
+    }
+    return validateRoomArrangement(
+      editRoomArrangement,
+      editPeopleTotals.newLodgingPeople,
+      editPeopleTotals.newLodgingAdults
+    );
+  }, [
+    editPeopleTotals.newHasLodging,
+    editRoomArrangement,
+    editPeopleTotals.newLodgingPeople,
+    editPeopleTotals.newLodgingAdults,
+  ]);
+
+  const editEffectiveRoomsCount = useMemo(() => {
+    if (!editPeopleTotals.newHasLodging) return 0;
+    if (editSingleAdultPolicy) return 1;
+    if (editPeopleTotals.newLodgingPeople < 1) return 0;
+    if (editRoomArrangement.length > 0) return editRoomArrangement.length;
+    return Math.ceil(editPeopleTotals.newLodgingPeople / 4);
+  }, [
+    editPeopleTotals.newHasLodging,
+    editSingleAdultPolicy,
+    editPeopleTotals.newLodgingPeople,
+    editRoomArrangement.length,
+  ]);
+
+  // Cálculo de tarifas para nuevos asistentes respetando precios, método de pago y descuentos originales
+  const editPricingSummary = useMemo(() => {
+    if (!selectedReservation || !effectiveEditTour) {
+      return {
+        lines: [],
+        addedSeatsCost: 0,
+        origExtraLodgingAmount: 0,
+        newExtraLodgingAmount: 0,
+        newExtraLodgingLabel: '',
+        extraLodgingDiff: 0,
+        projectedTotal: effectiveTotal,
+        addedMinDeposit: 0,
+        lodgingCostPerPerson: 0,
+      };
+    }
+
+    const baseCalc = calculateMultiPackagePricing({
+      tour: effectiveEditTour,
+      packageCounts: combinedPackageCounts,
+      lapInfants: editPeopleTotals.totalLapInfants,
+      hasValidPromoCode: Boolean(originalPromoCode),
+      promoCodeObj: originalPromoObj,
+      paymentMethod: originalPaymentMethod,
+      totalPaid: effectivePaid,
+      roomsCount: editEffectiveRoomsCount,
+      singleAdultRoomMode: editSingleAdultRoomMode,
+    });
+
+    let addedSeatsCost = 0;
+    let addedMinDeposit = 0;
+
+    const lockedLines = baseCalc.lines.map((line) => {
+      const savedUnits = origPackageMap.savedUnitMap[line.package_id] || {};
+      const lockedAdultUnit =
+        savedUnits.adult_unit_price !== null && savedUnits.adult_unit_price !== undefined
+          ? savedUnits.adult_unit_price
+          : line.effective_adult_unit_price;
+      const lockedChildUnit =
+        savedUnits.child_unit_price !== null && savedUnits.child_unit_price !== undefined
+          ? savedUnits.child_unit_price
+          : line.effective_child_unit_price;
+
+      const add = addedPackageCounts[line.package_id] || { adults: 0, children: 0 };
+      const aAdd = Math.max(0, Number(add.adults) || 0);
+      const cAdd = Math.max(0, Number(add.children) || 0);
+
+      addedSeatsCost += aAdd * lockedAdultUnit + cAdd * lockedChildUnit;
+      addedMinDeposit += (aAdd + cAdd) * (Number(line.min_deposit_per_seat) || 0);
+
+      return {
+        ...line,
+        locked_adult_unit_price: lockedAdultUnit,
+        locked_child_unit_price: lockedChildUnit,
+        added_adults: aAdd,
+        added_children: cAdd,
+      };
+    });
+
+    const lodgingCost = baseCalc.lodgingCostPerPerson || 0;
+    const origRoomsArr = Array.isArray(selectedReservation.room_arrangement)
+      ? selectedReservation.room_arrangement
+      : [];
+    const origSingleMode =
+      origRoomsArr[0]?.mode === 'private' ||
+      String(selectedReservation.room_summary || '').toLowerCase().includes('exclusiva')
+        ? 'private'
+        : 'shared';
+    const origRoomsCount = editPeopleTotals.origHasLodging
+      ? origRoomsArr.length > 0
+        ? origRoomsArr.length
+        : Math.ceil(Math.max(1, editPeopleTotals.origLodgingPeople) / 4)
+      : 0;
+
+    const origExtra = calculateExtraLodging({
+      hasLodging: editPeopleTotals.origHasLodging,
+      lodgingCostPerPerson: lodgingCost,
+      adults: editPeopleTotals.origLodgingAdults,
+      totalPeople: editPeopleTotals.origLodgingPeople,
+      roomsCount: origRoomsCount,
+      singleAdultRoomMode: origSingleMode,
+    });
+
+    const newExtra = calculateExtraLodging({
+      hasLodging: editPeopleTotals.newHasLodging,
+      lodgingCostPerPerson: lodgingCost,
+      adults: editPeopleTotals.newLodgingAdults,
+      totalPeople: editPeopleTotals.newLodgingPeople,
+      roomsCount: editEffectiveRoomsCount,
+      singleAdultRoomMode: editSingleAdultRoomMode,
+    });
+
+    const extraLodgingDiff = newExtra.extraLodgingAmount - origExtra.extraLodgingAmount;
+    const projectedTotal = Math.max(0, effectiveTotal + addedSeatsCost + extraLodgingDiff);
+
+    return {
+      lines: lockedLines,
+      addedSeatsCost,
+      origExtraLodgingAmount: origExtra.extraLodgingAmount,
+      newExtraLodgingAmount: newExtra.extraLodgingAmount,
+      newExtraLodgingLabel: newExtra.label,
+      extraLodgingDiff,
+      projectedTotal,
+      addedMinDeposit,
+      lodgingCostPerPerson: lodgingCost,
+      paymentMethodLabel: baseCalc.paymentMethodLabel,
+    };
+  }, [
+    selectedReservation,
+    effectiveEditTour,
+    combinedPackageCounts,
+    editPeopleTotals,
+    originalPromoCode,
+    originalPromoObj,
+    originalPaymentMethod,
+    effectivePaid,
+    effectiveTotal,
+    editEffectiveRoomsCount,
+    editSingleAdultRoomMode,
+    origPackageMap.savedUnitMap,
+    addedPackageCounts,
+  ]);
+
+  // Slots de nombres para los nuevos lugares agregados
+  const addedAttendeeSlots = useMemo(() => {
+    const slots = [];
+    let aNum = editPeopleTotals.origAdults;
+    let cNum = editPeopleTotals.origChildren;
+    editTourPackages.forEach((pkg) => {
+      const add = addedPackageCounts[pkg.id] || { adults: 0, children: 0 };
+      const aAdd = Math.max(0, Number(add.adults) || 0);
+      const cAdd = Math.max(0, Number(add.children) || 0);
+      for (let i = 0; i < aAdd; i += 1) {
+        aNum += 1;
+        slots.push({
+          label: editTourHasMultiplePackages
+            ? `Nuevo Adulto ${aNum} · ${pkg.name}`
+            : `Nuevo Adulto ${aNum}`,
+          packageName: pkg.name,
+          isChild: false,
+        });
+      }
+      for (let i = 0; i < cAdd; i += 1) {
+        cNum += 1;
+        slots.push({
+          label: editTourHasMultiplePackages
+            ? `Nuevo Niño ${cNum} · ${pkg.name}`
+            : `Nuevo Niño ${cNum}`,
+          packageName: pkg.name,
+          isChild: true,
+        });
+      }
+    });
+    return slots;
+  }, [
+    editTourPackages,
+    addedPackageCounts,
+    editTourHasMultiplePackages,
+    editPeopleTotals.origAdults,
+    editPeopleTotals.origChildren,
+  ]);
+
+  useEffect(() => {
+    setAddedAttendeeEntries((prev) => {
+      const next = [...prev];
+      if (next.length < addedAttendeeSlots.length) {
+        while (next.length < addedAttendeeSlots.length) {
+          next.push({ firstName: '', lastName: '', age: '' });
+        }
+      } else if (next.length > addedAttendeeSlots.length) {
+        next.length = addedAttendeeSlots.length;
+      }
+      return next;
+    });
+  }, [addedAttendeeSlots.length]);
+
+  useEffect(() => {
+    const target = Math.max(0, Number(addedLapInfants) || 0);
+    setAddedLapEntries((prev) => {
+      const next = [...prev];
+      if (next.length < target) {
+        while (next.length < target) {
+          next.push({ firstName: '', lastName: '' });
+        }
+      } else if (next.length > target) {
+        next.length = target;
+      }
+      return next;
+    });
+  }, [addedLapInfants]);
+
+  const handleAdjustAddedPackage = (pkgId, field, delta) => {
+    setSaveMessage('');
+    setSaveError('');
+    setAddedPackageCounts((prev) => {
+      const current = prev[pkgId] || { adults: 0, children: 0 };
+      const nextVal = Math.max(0, (Number(current[field]) || 0) + delta);
+      if (delta > 0 && dateCapacityInfo.hasLimit) {
+        const nextTotalAdded = editPeopleTotals.addedPaidSeats + delta;
+        if (nextTotalAdded > (dateCapacityInfo.availableSeats || 0)) {
+          return prev;
+        }
+      }
+      return {
+        ...prev,
+        [pkgId]: {
+          ...current,
+          [field]: nextVal,
+        },
+      };
+    });
+    setEditDirty(true);
+  };
+
+  const handleEditRoomAdd = () => {
+    if (editPeopleTotals.newLodgingPeople < 1) return;
+    setEditRoomArrangement((prev) =>
+      rebalanceRoomsForCount(prev, prev.length + 1, editPeopleTotals.newLodgingPeople)
+    );
+    setEditDirty(true);
+  };
+
+  const handleEditRoomRemove = (roomIdx) => {
+    const minRooms = Math.ceil(editPeopleTotals.newLodgingPeople / 4);
+    setEditRoomArrangement((prev) => {
+      if (prev.length <= minRooms) return prev;
+      const withoutRemoved = prev.filter((_, idx) => idx !== roomIdx);
+      return rebalanceRoomsForCount(
+        withoutRemoved,
+        prev.length - 1,
+        editPeopleTotals.newLodgingPeople
+      );
+    });
+    setEditDirty(true);
+  };
+
+  const handleEditRoomAdjust = (roomIdx, delta) => {
+    setEditRoomArrangement((prev) => adjustRoomOccupancyAuto(prev, roomIdx, delta));
+    setEditDirty(true);
+  };
+
+  const handleEditRoomNote = (roomIdx, text) => {
+    setEditRoomArrangement((prev) =>
+      prev.map((r, idx) => (idx === roomIdx ? { ...r, notes: text } : r))
+    );
+    setEditDirty(true);
+  };
 
   // Generar Pase de Abordar actualizado (cambia de diseño si ya está Liquidada)
   useEffect(() => {
@@ -813,18 +1415,203 @@ export default function CheckReservation({
       return;
     }
 
+    const missingNewAttendee = addedAttendeeEntries.some(
+      (item) => !cleanSpaces(item?.firstName) || !cleanSpaces(item?.lastName)
+    );
+    if (missingNewAttendee) {
+      setSaveError('Escribe nombre(s) y apellidos completos de cada nueva persona que estás agregando.');
+      return;
+    }
+
+    const missingNewChildAge = addedAttendeeSlots.some((slot, idx) => {
+      if (!slot?.isChild) return false;
+      const ageNum = Number(addedAttendeeEntries[idx]?.age);
+      return !ageNum || ageNum < 1 || ageNum > 10;
+    });
+    if (missingNewChildAge) {
+      setSaveError('Selecciona la edad (1 a 10 años) de cada nuevo niño que estás agregando.');
+      return;
+    }
+
+    const missingNewLap = addedLapEntries.some(
+      (item) => !cleanSpaces(item?.firstName) || !cleanSpaces(item?.lastName)
+    );
+    if (missingNewLap) {
+      setSaveError('Escribe nombre(s) y apellidos completos de cada niño en piernas que estás agregando.');
+      return;
+    }
+
+    if (editPeopleTotals.newHasLodging && !editRoomValidation.valid) {
+      setSaveError(editRoomValidation.error || 'Ajusta el acomodo de habitaciones antes de guardar.');
+      return;
+    }
+
+    const addedPaidCount = editPeopleTotals.addedPaidSeats;
+    const addedLapCount = Math.max(0, Number(addedLapInfants) || 0);
+
     setSavingChanges(true);
     try {
-      const composedNames = editAttendeeItems.map((item) => composeAttendeeFromEdit(item));
+      // 1. Verificación en vivo de cupo en Supabase si está agregando lugares con asiento
+      if (addedPaidCount > 0 && linkedDate && Number(linkedDate.total_seats) > 0) {
+        const { data: liveRows } = await supabase
+          .from('reservations')
+          .select('id, tour_id, tour_date_id, selected_departure_date, seats, adult_seats, child_seats, status')
+          .eq('tour_id', selectedReservation.tour_id);
+        const liveCap = getDateCapacityInfo(linkedDate, liveRows || []);
+        if (liveCap.hasLimit && addedPaidCount > liveCap.availableSeats) {
+          setSaveError(
+            `El cupo se actualizó hace unos instantes: solo quedan ${liveCap.availableSeats} lugar(es) disponible(s) en esta salida.`
+          );
+          setSavingChanges(false);
+          return;
+        }
+      }
+
+      const composedExistingNames = editAttendeeItems.map((item) => composeAttendeeFromEdit(item));
+      const formattedNewPaidNames = addedAttendeeEntries.map((entry, idx) => {
+        const full = joinFullName(entry.firstName, entry.lastName);
+        const slot = addedAttendeeSlots[idx];
+        const tags = [];
+        if (slot?.isChild) {
+          const ageNum = Number(entry.age);
+          if (ageNum >= 1 && ageNum <= 10) {
+            tags.push(`Niño · ${ageNum} ${ageNum === 1 ? 'año' : 'años'}`);
+          } else {
+            tags.push('Niño');
+          }
+        }
+        if (editTourHasMultiplePackages && slot?.packageName) {
+          tags.push(slot.packageName);
+        }
+        return tags.length > 0 ? `${full} (${tags.join(' · ')})` : full;
+      });
+      const formattedNewLapNames = addedLapEntries.map(
+        (entry) => `${joinFullName(entry.firstName, entry.lastName)} (En piernas · sin asiento ni entradas)`
+      );
+      const composedNames = [
+        ...composedExistingNames,
+        ...formattedNewPaidNames,
+        ...formattedNewLapNames,
+      ];
       const formattedEmergency = formatEmergencyContact(editEmergencyName, cleanEmPhone);
+
+      const updatePayload = {
+        email: cleanEmail,
+        emergency_contact: formattedEmergency,
+        attendee_names: composedNames,
+      };
+
+      // Construir nuevo acomodo de habitaciones si el viaje tiene hospedaje
+      let roomArrangementPayload = selectedReservation.room_arrangement || [];
+      let roomSummaryText = selectedReservation.room_summary || '';
+      if (editPeopleTotals.newHasLodging) {
+        if (editSingleAdultPolicy === 'shared_or_private') {
+          const minorsDesc = [
+            editPeopleTotals.newLodgingChildren > 0
+              ? `${editPeopleTotals.newLodgingChildren} niño(s) (10 años o menos)`
+              : '',
+            editPeopleTotals.totalLapInfants > 0
+              ? `${editPeopleTotals.totalLapInfants} niño(s) en piernas`
+              : '',
+          ]
+            .filter(Boolean)
+            .join(' y ');
+          const groupDesc = minorsDesc ? `1 adulto + ${minorsDesc}` : '1 adulto solo';
+
+          if (editSingleAdultRoomMode === 'private') {
+            roomArrangementPayload = [
+              {
+                room_number: 1,
+                occupancy: editPeopleTotals.newLodgingPeople,
+                mode: 'private',
+                notes: `Habitación exclusiva (${groupDesc})`,
+              },
+            ];
+            roomSummaryText = `1 habitación privada exclusiva (${getRoomTypeLabel(
+              editPeopleTotals.newLodgingPeople
+            )}) · ${groupDesc} · +${formatMXN(editPricingSummary.newExtraLodgingAmount)}`;
+          } else {
+            roomArrangementPayload = [
+              {
+                room_number: 1,
+                occupancy: editPeopleTotals.newLodgingPeople,
+                mode: 'shared',
+                notes: `Habitación compartida (mismo género, camas separadas) · ${groupDesc}`,
+              },
+            ];
+            roomSummaryText = `Habitación compartida (mismo género, camas separadas) · ${groupDesc}`;
+          }
+        } else {
+          roomArrangementPayload = editRoomArrangement.map((r, idx) => ({
+            room_number: idx + 1,
+            occupancy: Number(r.occupancy) || 1,
+            mode: 'private',
+            notes: String(r.notes || '').trim(),
+          }));
+          roomSummaryText = formatRoomArrangementSummary(
+            roomArrangementPayload,
+            editPricingSummary.newExtraLodgingAmount,
+            editPricingSummary.newExtraLodgingLabel
+          );
+        }
+      }
+
+      const roomChanged =
+        editPeopleTotals.newHasLodging &&
+        (JSON.stringify(roomArrangementPayload) !==
+          JSON.stringify(selectedReservation.room_arrangement || []) ||
+          roomSummaryText !== String(selectedReservation.room_summary || ''));
+
+      if (addedPaidCount > 0 || addedLapCount > 0 || roomChanged) {
+        const nextTotal = editPricingSummary.projectedTotal;
+        const nextFinStatus =
+          nextTotal > 0 && effectivePaid === nextTotal
+            ? 'Liquidada'
+            : nextTotal > 0 && effectivePaid > nextTotal
+            ? 'Saldo a favor'
+            : 'Reservada';
+        const nextStatus =
+          nextFinStatus === 'Liquidada'
+            ? 'liquidada'
+            : effectivePaid > 0
+            ? 'confirmada'
+            : selectedReservation.status || 'pendiente_confirmacion';
+
+        const updatedPkgSelections = editPricingSummary.lines
+          .filter((line) => line.adults + line.children > 0)
+          .map((line) => ({
+            package_id: line.package_id,
+            package_name: line.package_name,
+            includes_lodging: Boolean(line.includes_lodging),
+            adults: line.adults,
+            children: line.children,
+            seats: line.adults + line.children,
+            adult_unit_price: line.locked_adult_unit_price,
+            child_unit_price: line.locked_child_unit_price,
+            min_deposit_per_seat: line.min_deposit_per_seat,
+            subtotal:
+              line.adults * line.locked_adult_unit_price +
+              line.children * line.locked_child_unit_price,
+            payment_method: originalPaymentMethod,
+            payment_method_label: editPricingSummary.paymentMethodLabel,
+          }));
+
+        updatePayload.seats = editPeopleTotals.totalPaidSeats;
+        updatePayload.adult_seats = editPeopleTotals.totalAdults;
+        updatePayload.child_seats = editPeopleTotals.totalChildren;
+        updatePayload.lap_infants = editPeopleTotals.totalLapInfants;
+        updatePayload.total_amount = nextTotal;
+        updatePayload.financial_status = nextFinStatus;
+        updatePayload.status = nextStatus;
+        updatePayload.package_selections = updatedPkgSelections;
+        updatePayload.room_arrangement = roomArrangementPayload;
+        updatePayload.room_summary = roomSummaryText;
+        updatePayload.reviewed_by_agency = false;
+      }
 
       const { data, error } = await supabase
         .from('reservations')
-        .update({
-          email: cleanEmail,
-          emergency_contact: formattedEmergency,
-          attendee_names: composedNames,
-        })
+        .update(updatePayload)
         .eq('id', selectedReservation.id)
         .select()
         .single();
@@ -833,8 +1620,17 @@ export default function CheckReservation({
 
       setSelectedReservation(data);
       setEditAttendeeItems(composedNames.map((n) => parseAttendeeForEdit(n)));
+      setAddedPackageCounts({});
+      setAddedLapInfants(0);
+      setAddedAttendeeEntries([]);
+      setAddedLapEntries([]);
       setEditDirty(false);
-      setSaveMessage('✓ Datos actualizados correctamente.');
+      setLastAddedSeatsSaved(addedPaidCount);
+      setSaveMessage(
+        addedPaidCount > 0
+          ? `✓ ¡Reservación actualizada! Se agregaron ${addedPaidCount} lugar(es) nuevo(s) respetando tus precios y descuentos originales.`
+          : '✓ Datos actualizados correctamente.'
+      );
 
       if (onDataUpdated) {
         await onDataUpdated();
@@ -1250,7 +2046,7 @@ export default function CheckReservation({
                         id: 'abono',
                         label: remainingAmount > 0 ? 'Registrar un abono' : 'Historial de abonos',
                       },
-                      { id: 'edit', label: 'Actualizar datos' },
+                      { id: 'edit', label: 'Editar / Agregar personas' },
                     ]
                   : []),
               ].map((tab) => (
@@ -1502,7 +2298,7 @@ export default function CheckReservation({
                 <a
                   href={buildWhatsAppConfirmationUrl({
                     phone: BRAND_INFO.phone || '2381280864',
-                    message: `Hola ${BRAND_INFO.agencyName}, acabo de registrar un abono de ${formatMXN(abonoSuccess.amount)} para mi reservación ${abonoSuccess.folio} (${selectedReservation.tour_title}).\n\nEnlace de mi reservación:\n${directLink}`,
+                    message: `Hola ${BRAND_INFO.agencyName}, acabo de registrar un abono de ${formatMXN(abonoSuccess.amount)} para mi reservación ${abonoSuccess.folio} (${selectedReservation.tour_title}${departureDateVal ? ` · ${formatDateES(departureDateVal)}` : ''}).\n\nEnlace de mi reservación:\n${directLink}`,
                   })}
                   target="_blank"
                   rel="noreferrer"
@@ -1525,7 +2321,7 @@ export default function CheckReservation({
                 <a
                   href={buildWhatsAppConfirmationUrl({
                     phone: BRAND_INFO.phone || '2381280864',
-                    message: `Hola ${BRAND_INFO.agencyName}, solicito mi link de pago con tarjeta para abonar a mi reservación ${selectedReservation.folio} (${selectedReservation.tour_title}). Titular: ${selectedReservation.holder_name}. Saldo restante: ${formatMXN(remainingAmount)}.`,
+                    message: `Hola ${BRAND_INFO.agencyName}, solicito mi link de pago con tarjeta para abonar a mi reservación ${selectedReservation.folio} (${selectedReservation.tour_title}${departureDateVal ? ` · ${formatDateES(departureDateVal)}` : ''}). Titular: ${selectedReservation.holder_name}. Saldo restante: ${formatMXN(remainingAmount)}.`,
                   })}
                   target="_blank"
                   rel="noreferrer"
@@ -1716,7 +2512,7 @@ export default function CheckReservation({
       )}
 
       {/* ==================================================================== */}
-      {/* SUB-VISTA C: EDITAR DATOS PERMITIDOS (SIN CURP)                      */}
+      {/* SUB-VISTA C: EDITAR DATOS Y AGREGAR MÁS PERSONAS                     */}
       {/* ==================================================================== */}
       {activeSubView === 'edit' && !tripConcluded && (() => {
         const editEmailTypo = detectEmailTypo(editEmail);
@@ -1726,192 +2522,786 @@ export default function CheckReservation({
           holderPhone10.length === 10 &&
           editEmLen === 10 &&
           normalizePhone10(editEmergencyPhone) === holderPhone10;
+        const maxExtraSeats = dateCapacityInfo.hasLimit
+          ? Math.max(0, dateCapacityInfo.availableSeats || 0)
+          : null;
+        const remainingExtraSeats =
+          maxExtraSeats !== null ? Math.max(0, maxExtraSeats - editPeopleTotals.addedPaidSeats) : null;
+        const hasSeatOrRoomChanges =
+          editPeopleTotals.addedPaidSeats > 0 ||
+          addedLapInfants > 0 ||
+          editPricingSummary.extraLodgingDiff !== 0;
+        const singleEditPkg = editTourPackages[0] || null;
+        const singleEditLine = editPricingSummary.lines[0] || null;
+        const singleAdded = singleEditPkg
+          ? addedPackageCounts[singleEditPkg.id] || { adults: 0, children: 0 }
+          : { adults: 0, children: 0 };
 
         return (
           <form
             onSubmit={handleSaveAllowedEdits}
-            className="tt-step-enter mx-auto max-w-2xl space-y-5 rounded-3xl border border-slate-200 bg-white p-6 shadow-sm"
+            className="tt-step-enter mx-auto max-w-3xl space-y-5"
           >
-            <div>
-              <h3 className="text-lg font-black text-slate-900">
-                Actualizar datos de contacto y asistentes
-              </h3>
-              <p className="text-xs text-slate-500">
-                Puedes actualizar tu correo, contacto de emergencia y los nombres de las personas que viajan. Las etiquetas de tarifa/edad se conservan protegidas automáticamente.
+            {/* BLOQUE 1: AGREGAR MÁS PERSONAS */}
+            <div className="space-y-4 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <span className="inline-block rounded-full bg-blue-100 px-2.5 py-0.5 text-[10px] font-extrabold text-blue-800">
+                    Lugares y acompañantes
+                  </span>
+                  <h3 className="mt-1 text-lg font-black text-slate-900">
+                    ¿Deseas agregar más personas a tu reservación?
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Se respetan los precios, forma de pago ({editPricingSummary.paymentMethodLabel || formatPaymentMethodLabel(originalPaymentMethod)})
+                    {originalPromoCode ? ` y tu código ${originalPromoCode}` : ''} de tu reservación original.
+                  </p>
+                </div>
+                {dateCapacityInfo.hasLimit && (
+                  <span
+                    className={`rounded-full px-3 py-1 text-xs font-extrabold ${
+                      dateCapacityInfo.isSoldOut
+                        ? 'bg-rose-100 text-rose-800'
+                        : 'bg-emerald-100 text-emerald-800'
+                    }`}
+                  >
+                    {dateCapacityInfo.isSoldOut
+                      ? 'Cupo lleno'
+                      : `${remainingExtraSeats} lugar${remainingExtraSeats === 1 ? '' : 'es'} disponible${remainingExtraSeats === 1 ? '' : 's'}`}
+                  </span>
+                )}
+              </div>
+
+              {dateCapacityInfo.isSoldOut ? (
+                <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs font-semibold text-amber-900">
+                  Esta fecha ya alcanzó su cupo máximo; aún puedes cambiar nombres y datos de contacto abajo, pero ya no hay lugares adicionales disponibles.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {editTourHasMultiplePackages ? (
+                    editPricingSummary.lines.map((line) => {
+                      const orig = origPackageMap.counts[line.package_id] || { adults: 0, children: 0 };
+                      const add = addedPackageCounts[line.package_id] || { adults: 0, children: 0 };
+                      const canAddMore = !dateCapacityInfo.hasLimit || remainingExtraSeats > 0;
+                      return (
+                        <div
+                          key={line.package_id}
+                          className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-3"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <p className="text-sm font-black text-slate-900">{line.package_name}</p>
+                              <p className="text-[11px] text-slate-600">
+                                Adulto: <strong>{formatMXN(line.locked_adult_unit_price)}</strong> · Niño (≤10 años):{' '}
+                                <strong>{formatMXN(line.locked_child_unit_price)}</strong>
+                              </p>
+                            </div>
+                            {(add.adults > 0 || add.children > 0) && (
+                              <span className="rounded-full bg-blue-600 px-2.5 py-0.5 text-[11px] font-extrabold text-white">
+                                +{add.adults + add.children} nuevo(s)
+                              </span>
+                            )}
+                          </div>
+                          <div className="grid gap-2.5 sm:grid-cols-2">
+                            <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-3.5 py-2.5">
+                              <div>
+                                <p className="text-xs font-extrabold text-slate-800">Adultos</p>
+                                <p className="text-[10px] text-slate-500">
+                                  Actuales: {orig.adults}{add.adults > 0 ? ` (+${add.adults})` : ''}
+                                </p>
+                              </div>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={add.adults <= 0}
+                                  onClick={() => handleAdjustAddedPackage(line.package_id, 'adults', -1)}
+                                  className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-300 bg-slate-50 text-base font-black text-slate-800 disabled:opacity-35"
+                                >
+                                  −
+                                </button>
+                                <span className="w-6 text-center text-sm font-black text-slate-900">
+                                  {orig.adults + add.adults}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={!canAddMore}
+                                  onClick={() => handleAdjustAddedPackage(line.package_id, 'adults', 1)}
+                                  className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-600 text-base font-black text-white disabled:opacity-35"
+                                >
+                                  +
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-3.5 py-2.5">
+                              <div>
+                                <p className="text-xs font-extrabold text-slate-800">Niños (≤10 años)</p>
+                                <p className="text-[10px] text-slate-500">
+                                  Actuales: {orig.children}{add.children > 0 ? ` (+${add.children})` : ''}
+                                </p>
+                              </div>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={add.children <= 0}
+                                  onClick={() => handleAdjustAddedPackage(line.package_id, 'children', -1)}
+                                  className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-300 bg-slate-50 text-base font-black text-slate-800 disabled:opacity-35"
+                                >
+                                  −
+                                </button>
+                                <span className="w-6 text-center text-sm font-black text-slate-900">
+                                  {orig.children + add.children}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={!canAddMore}
+                                  onClick={() => handleAdjustAddedPackage(line.package_id, 'children', 1)}
+                                  className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-600 text-base font-black text-white disabled:opacity-35"
+                                >
+                                  +
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })
+                  ) : singleEditPkg && singleEditLine ? (
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <div className="flex items-center justify-between rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
+                        <div>
+                          <p className="text-sm font-black text-slate-900">Adultos</p>
+                          <p className="text-[11px] text-slate-600">
+                            {formatMXN(singleEditLine.locked_adult_unit_price)} c/u · Actuales: {editPeopleTotals.origAdults}
+                            {singleAdded.adults > 0 ? ` (+${singleAdded.adults})` : ''}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={singleAdded.adults <= 0}
+                            onClick={() => handleAdjustAddedPackage(singleEditPkg.id, 'adults', -1)}
+                            className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-300 bg-white text-lg font-black text-slate-800 disabled:opacity-35"
+                          >
+                            −
+                          </button>
+                          <span className="w-7 text-center text-base font-black text-slate-900">
+                            {editPeopleTotals.totalAdults}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={dateCapacityInfo.hasLimit && remainingExtraSeats <= 0}
+                            onClick={() => handleAdjustAddedPackage(singleEditPkg.id, 'adults', 1)}
+                            className="flex h-9 w-9 items-center justify-center rounded-xl bg-blue-600 text-lg font-black text-white disabled:opacity-35"
+                          >
+                            +
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
+                        <div>
+                          <p className="text-sm font-black text-slate-900">Niños (≤10 años)</p>
+                          <p className="text-[11px] text-slate-600">
+                            {formatMXN(singleEditLine.locked_child_unit_price)} c/u · Actuales: {editPeopleTotals.origChildren}
+                            {singleAdded.children > 0 ? ` (+${singleAdded.children})` : ''}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={singleAdded.children <= 0}
+                            onClick={() => handleAdjustAddedPackage(singleEditPkg.id, 'children', -1)}
+                            className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-300 bg-white text-lg font-black text-slate-800 disabled:opacity-35"
+                          >
+                            −
+                          </button>
+                          <span className="w-7 text-center text-base font-black text-slate-900">
+                            {editPeopleTotals.totalChildren}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={dateCapacityInfo.hasLimit && remainingExtraSeats <= 0}
+                            onClick={() => handleAdjustAddedPackage(singleEditPkg.id, 'children', 1)}
+                            className="flex h-9 w-9 items-center justify-center rounded-xl bg-blue-600 text-lg font-black text-white disabled:opacity-35"
+                          >
+                            +
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {/* Niños en piernas (hasta 3 años) */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
+                    <div>
+                      <p className="text-xs font-black text-slate-900">
+                        Niños de hasta 3 años en piernas ($0.00 · sin asiento ni entradas)
+                      </p>
+                      <p className="text-[11px] text-slate-500">
+                        Actuales: {origLapInfants}{addedLapInfants > 0 ? ` (+${addedLapInfants} nuevo)` : ''}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={addedLapInfants <= 0}
+                        onClick={() => {
+                          setAddedLapInfants((n) => Math.max(0, n - 1));
+                          setEditDirty(true);
+                        }}
+                        className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-300 bg-white text-base font-black text-slate-800 disabled:opacity-35"
+                      >
+                        −
+                      </button>
+                      <span className="w-6 text-center text-sm font-black text-slate-900">
+                        {editPeopleTotals.totalLapInfants}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAddedLapInfants((n) => n + 1);
+                          setEditDirty(true);
+                        }}
+                        className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-800 text-base font-black text-white"
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <p className="text-[11px] text-slate-500">
+                Puedes agregar lugares nuevos mientras haya disponibilidad. Para reducir o cancelar lugares ya reservados contáctanos por WhatsApp.
               </p>
             </div>
 
-            <div className="space-y-4">
-              <div>
-                <label className="block text-xs font-bold text-slate-700">Correo electrónico *</label>
-                <input
-                  type="email"
-                  required
-                  value={editEmail}
-                  onChange={(e) => {
-                    setEditEmail(e.target.value.replace(/\s+/g, ''));
-                    setEditDirty(true);
-                    setSaveError('');
-                  }}
-                  className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm"
-                />
-                {editEmailTypo && (
-                  <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-950">
-                    <span>
-                      ¿Quisiste decir <strong>{editEmailTypo}</strong>?
-                    </span>
+            {/* BLOQUE 2: REACOMODO DE HABITACIONES (SI ES VIAJE CON HOSPEDAJE) */}
+            {editPeopleTotals.newHasLodging && (
+              <div className="space-y-4 rounded-3xl border-2 border-indigo-200 bg-indigo-50/40 p-5 shadow-sm sm:p-6">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <h3 className="text-base font-black text-slate-900">
+                      Acomodo de habitaciones
+                    </h3>
+                    <p className="mt-0.5 text-xs text-slate-600">
+                      {editPeopleTotals.addedPaidSeats > 0 || addedLapInfants > 0
+                        ? 'Agregaste nuevos asistentes: confirma cómo se acomodarán ahora todas las personas (máximo 4 por habitación).'
+                        : 'Máximo 4 personas por habitación, incluyendo niños.'}
+                    </p>
+                  </div>
+                  <span className="rounded-full bg-indigo-100 px-3 py-1 text-xs font-extrabold text-indigo-900">
+                    {editPeopleTotals.newLodgingPeople} viajero{editPeopleTotals.newLodgingPeople === 1 ? '' : 's'}
+                  </span>
+                </div>
+
+                {editSingleAdultPolicy === 'shared_or_private' ? (
+                  <div className="grid gap-3 sm:grid-cols-2">
                     <button
                       type="button"
                       onClick={() => {
-                        setEditEmail(editEmailTypo);
+                        setEditSingleAdultRoomMode('shared');
                         setEditDirty(true);
-                        setSaveError('');
                       }}
-                      className="rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-extrabold text-white hover:bg-amber-700"
+                      className={`rounded-2xl border-2 p-4 text-left text-xs transition ${
+                        editSingleAdultRoomMode === 'shared'
+                          ? 'border-blue-600 bg-white shadow-sm'
+                          : 'border-slate-200 bg-white/80'
+                      }`}
                       style={{ cursor: 'pointer' }}
                     >
-                      Corregir
+                      <p className="font-black text-slate-900">
+                        Habitación compartida ($0.00 extra)
+                      </p>
+                      <p className="mt-1 text-slate-600">
+                        Posibilidad de compartir habitación con otra persona del mismo género, en camas separadas.
+                      </p>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditSingleAdultRoomMode('private');
+                        setEditDirty(true);
+                      }}
+                      className={`rounded-2xl border-2 p-4 text-left text-xs transition ${
+                        editSingleAdultRoomMode === 'private'
+                          ? 'border-indigo-600 bg-white shadow-sm'
+                          : 'border-slate-200 bg-white/80'
+                      }`}
+                      style={{ cursor: 'pointer' }}
+                    >
+                      <p className="font-black text-slate-900">
+                        Habitación privada (+{formatMXN(editPricingSummary.lodgingCostPerPerson)})
+                      </p>
+                      <p className="mt-1 text-slate-600">
+                        Habitación exclusiva. No se comparte con nadie más.
+                      </p>
                     </button>
                   </div>
-                )}
-              </div>
+                ) : (
+                  <>
+                    <div className="space-y-2.5">
+                      {editRoomArrangement.map((room, idx) => {
+                        const canMinus = canAdjustRoomOccupancy(editRoomArrangement, idx, -1);
+                        const canPlus = canAdjustRoomOccupancy(editRoomArrangement, idx, 1);
+                        return (
+                          <div
+                            key={idx}
+                            className="rounded-2xl border border-slate-200 bg-white p-3.5 text-xs shadow-sm"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div>
+                                <p className="text-sm font-black text-slate-900">
+                                  Habitación {idx + 1} · {getRoomTypeLabel(room.occupancy)}
+                                </p>
+                                <p className="text-[11px] text-slate-500">
+                                  Máximo 4 personas por habitación, incluyendo niños
+                                </p>
+                              </div>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={!canMinus}
+                                  onClick={() => handleEditRoomAdjust(idx, -1)}
+                                  className="flex h-8 w-8 items-center justify-center rounded-xl border border-slate-300 bg-slate-50 text-base font-black text-slate-800 disabled:opacity-35"
+                                >
+                                  −
+                                </button>
+                                <span className="w-6 text-center text-base font-black text-slate-900">
+                                  {room.occupancy}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={!canPlus}
+                                  onClick={() => handleEditRoomAdjust(idx, 1)}
+                                  className="flex h-8 w-8 items-center justify-center rounded-xl bg-indigo-600 text-base font-black text-white disabled:opacity-35"
+                                >
+                                  +
+                                </button>
+                                {editRoomArrangement.length > editRoomValidation.minRooms && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleEditRoomRemove(idx)}
+                                    className="rounded-xl bg-rose-100 px-2.5 py-1.5 text-[11px] font-bold text-rose-800"
+                                  >
+                                    Quitar
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            <input
+                              type="text"
+                              value={room.notes || ''}
+                              onChange={(e) => handleEditRoomNote(idx, e.target.value)}
+                              placeholder="Opcional: ¿quiénes se quedan en esta habitación?"
+                              className="mt-2.5 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs"
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
 
-              <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 space-y-3">
-                <p className="text-xs font-extrabold text-slate-800">
-                  Contacto de emergencia (persona que no viaja contigo) *
-                </p>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-600">
-                      Nombre y parentesco *
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      value={editEmergencyName}
-                      onChange={(e) => {
-                        setEditEmergencyName(e.target.value);
-                        setEditDirty(true);
-                        setSaveError('');
-                      }}
-                      placeholder="Ej. Rosa Hernández (Mamá)"
-                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm"
-                    />
-                  </div>
-                  <div>
-                    <div className="flex items-center justify-between gap-2">
-                      <label className="block text-[11px] font-bold text-slate-600">
-                        Teléfono (10 dígitos) *
-                      </label>
-                      <span
-                        className={`text-[11px] font-bold ${
-                          editSamePhone
-                            ? 'text-rose-600'
-                            : editEmLen === 10
-                            ? 'text-emerald-700'
-                            : 'text-slate-400'
-                        }`}
-                      >
-                        {editEmLen}/10
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      {editRoomArrangement.length < editRoomValidation.maxRooms ? (
+                        <button
+                          type="button"
+                          onClick={handleEditRoomAdd}
+                          className="rounded-xl border border-indigo-300 bg-white px-3.5 py-2 text-xs font-bold text-indigo-800 hover:bg-indigo-50"
+                          style={{ cursor: 'pointer' }}
+                        >
+                          + Agregar otra habitación
+                        </button>
+                      ) : (
+                        <span className="text-[11px] text-slate-500">
+                          Máximo {editRoomValidation.maxRooms} habitación(es).
+                        </span>
+                      )}
+                      <span className="rounded-full bg-emerald-100 px-3 py-1 text-xs font-extrabold text-emerald-800">
+                        ✓ Acomodadas: {editRoomValidation.assignedPeople}/{editPeopleTotals.newLodgingPeople}
                       </span>
                     </div>
-                    <input
-                      type="tel"
-                      inputMode="numeric"
-                      maxLength={14}
-                      required
-                      value={editEmergencyPhone}
-                      onChange={(e) => {
-                        setEditEmergencyPhone(normalizePhone10(e.target.value));
-                        setEditDirty(true);
-                        setSaveError('');
-                      }}
-                      placeholder="Ej. 2389876543"
-                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-semibold tracking-wide"
-                    />
-                  </div>
-                </div>
-                {editSamePhone && (
-                  <p className="text-[11px] font-bold text-rose-600">
-                    El teléfono de emergencia debe ser distinto al WhatsApp del titular.
-                  </p>
+
+                    {editPricingSummary.newExtraLodgingAmount > 0 && (
+                      <div className="rounded-2xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950">
+                        <strong>Cargo por hospedaje adicional:</strong> {editPricingSummary.newExtraLodgingLabel} (+
+                        {formatMXN(editPricingSummary.newExtraLodgingAmount)}).
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
-            </div>
+            )}
 
-            <div className="space-y-3">
-              <label className="block text-xs font-extrabold text-slate-700">
-                Nombres completos de asistentes *
-              </label>
-              {editAttendeeItems.map((item, idx) => (
-                <div
-                  key={idx}
-                  className="rounded-2xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-extrabold text-slate-700">
-                      Asistente {idx + 1}
-                    </span>
-                    {item.tag && (
-                      <span className="rounded-full bg-indigo-100 px-2.5 py-0.5 text-[10px] font-bold text-indigo-800">
-                        {item.tag.replace(/^\(|\)$/g, '')}
+            {/* BLOQUE 3: DATOS DE CONTACTO Y NOMBRES DE ASISTENTES (ACTUALES + NUEVOS) */}
+            <div className="space-y-5 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+              <div>
+                <h3 className="text-lg font-black text-slate-900">
+                  Datos de contacto y asistentes
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Puedes corregir tu correo, contacto de emergencia y cambiar los nombres de las personas registradas (las etiquetas de tarifa/edad se conservan protegidas).
+                </p>
+              </div>
+
+              <div className="space-y-4">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700">Correo electrónico *</label>
+                  <input
+                    type="email"
+                    required
+                    value={editEmail}
+                    onChange={(e) => {
+                      setEditEmail(e.target.value.replace(/\s+/g, ''));
+                      setEditDirty(true);
+                      setSaveError('');
+                    }}
+                    className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm"
+                  />
+                  {editEmailTypo && (
+                    <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-950">
+                      <span>
+                        ¿Quisiste decir <strong>{editEmailTypo}</strong>?
                       </span>
-                    )}
-                  </div>
-                  <div className="grid gap-2.5 sm:grid-cols-2">
-                    <input
-                      type="text"
-                      required
-                      value={item.firstName}
-                      onChange={(e) => {
-                        const next = [...editAttendeeItems];
-                        next[idx] = { ...next[idx], firstName: e.target.value };
-                        setEditAttendeeItems(next);
-                        setEditDirty(true);
-                        setSaveError('');
-                      }}
-                      placeholder="Nombre(s) *"
-                      className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm"
-                    />
-                    <input
-                      type="text"
-                      required
-                      value={item.lastName}
-                      onChange={(e) => {
-                        const next = [...editAttendeeItems];
-                        next[idx] = { ...next[idx], lastName: e.target.value };
-                        setEditAttendeeItems(next);
-                        setEditDirty(true);
-                        setSaveError('');
-                      }}
-                      placeholder="Apellidos *"
-                      className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm"
-                    />
-                  </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditEmail(editEmailTypo);
+                          setEditDirty(true);
+                          setSaveError('');
+                        }}
+                        className="rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-extrabold text-white hover:bg-amber-700"
+                        style={{ cursor: 'pointer' }}
+                      >
+                        Corregir
+                      </button>
+                    </div>
+                  )}
                 </div>
-              ))}
+
+                <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 space-y-3">
+                  <p className="text-xs font-extrabold text-slate-800">
+                    Contacto de emergencia (persona que no viaja contigo) *
+                  </p>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-600">
+                        Nombre y parentesco *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={editEmergencyName}
+                        onChange={(e) => {
+                          setEditEmergencyName(e.target.value);
+                          setEditDirty(true);
+                          setSaveError('');
+                        }}
+                        placeholder="Ej. Rosa Hernández (Mamá)"
+                        className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="block text-[11px] font-bold text-slate-600">
+                          Teléfono (10 dígitos) *
+                        </label>
+                        <span
+                          className={`text-[11px] font-bold ${
+                            editSamePhone
+                              ? 'text-rose-600'
+                              : editEmLen === 10
+                              ? 'text-emerald-700'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          {editEmLen}/10
+                        </span>
+                      </div>
+                      <input
+                        type="tel"
+                        inputMode="numeric"
+                        maxLength={14}
+                        required
+                        value={editEmergencyPhone}
+                        onChange={(e) => {
+                          setEditEmergencyPhone(normalizePhone10(e.target.value));
+                          setEditDirty(true);
+                          setSaveError('');
+                        }}
+                        placeholder="Ej. 2389876543"
+                        className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-semibold tracking-wide"
+                      />
+                    </div>
+                  </div>
+                  {editSamePhone && (
+                    <p className="text-[11px] font-bold text-rose-600">
+                      El teléfono de emergencia debe ser distinto al WhatsApp del titular.
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div className="space-y-3">
+                <label className="block text-xs font-extrabold text-slate-700">
+                  Asistentes registrados actualmente *
+                </label>
+                {editAttendeeItems.map((item, idx) => (
+                  <div
+                    key={idx}
+                    className="rounded-2xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-extrabold text-slate-700">
+                        Asistente {idx + 1}
+                      </span>
+                      {item.tag && (
+                        <span className="rounded-full bg-indigo-100 px-2.5 py-0.5 text-[10px] font-bold text-indigo-800">
+                          {item.tag.replace(/^\(|\)$/g, '')}
+                        </span>
+                      )}
+                    </div>
+                    <div className="grid gap-2.5 sm:grid-cols-2">
+                      <input
+                        type="text"
+                        required
+                        value={item.firstName}
+                        onChange={(e) => {
+                          const next = [...editAttendeeItems];
+                          next[idx] = { ...next[idx], firstName: e.target.value };
+                          setEditAttendeeItems(next);
+                          setEditDirty(true);
+                          setSaveError('');
+                        }}
+                        placeholder="Nombre(s) *"
+                        className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm"
+                      />
+                      <input
+                        type="text"
+                        required
+                        value={item.lastName}
+                        onChange={(e) => {
+                          const next = [...editAttendeeItems];
+                          next[idx] = { ...next[idx], lastName: e.target.value };
+                          setEditAttendeeItems(next);
+                          setEditDirty(true);
+                          setSaveError('');
+                        }}
+                        placeholder="Apellidos *"
+                        className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm"
+                      />
+                    </div>
+                  </div>
+                ))}
+
+                {/* Campos para las NUEVAS personas agregadas */}
+                {addedAttendeeSlots.length > 0 && (
+                  <div className="space-y-3 border-t border-blue-100 pt-3">
+                    <label className="block text-xs font-extrabold text-blue-800">
+                      Datos de los nuevos lugares que estás agregando ({addedAttendeeSlots.length}) *
+                    </label>
+                    {addedAttendeeSlots.map((slot, idx) => {
+                      const entry = addedAttendeeEntries[idx] || { firstName: '', lastName: '', age: '' };
+                      return (
+                        <div
+                          key={`new-att-${idx}`}
+                          className="rounded-2xl border-2 border-blue-200 bg-blue-50/40 p-3.5 space-y-2"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-xs font-extrabold text-blue-950">
+                              {slot.label} *
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <span className="rounded-full bg-blue-600 px-2 py-0.5 text-[10px] font-bold text-white">
+                                Nuevo lugar
+                              </span>
+                              {slot.isChild && (
+                                <select
+                                  value={entry.age || ''}
+                                  onChange={(e) => {
+                                    const next = [...addedAttendeeEntries];
+                                    next[idx] = { ...entry, age: e.target.value };
+                                    setAddedAttendeeEntries(next);
+                                    setSaveError('');
+                                  }}
+                                  className="rounded-xl border border-blue-300 bg-white px-2.5 py-1 text-xs font-bold text-slate-800"
+                                >
+                                  <option value="">Edad *</option>
+                                  {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((age) => (
+                                    <option key={age} value={String(age)}>
+                                      {age} {age === 1 ? 'año' : 'años'}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                            </div>
+                          </div>
+                          <div className="grid gap-2.5 sm:grid-cols-2">
+                            <input
+                              type="text"
+                              required
+                              value={entry.firstName}
+                              onChange={(e) => {
+                                const next = [...addedAttendeeEntries];
+                                next[idx] = { ...entry, firstName: e.target.value };
+                                setAddedAttendeeEntries(next);
+                                setSaveError('');
+                              }}
+                              placeholder="Nombre(s) *"
+                              className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm"
+                            />
+                            <input
+                              type="text"
+                              required
+                              value={entry.lastName}
+                              onChange={(e) => {
+                                const next = [...addedAttendeeEntries];
+                                next[idx] = { ...entry, lastName: e.target.value };
+                                setAddedAttendeeEntries(next);
+                                setSaveError('');
+                              }}
+                              placeholder="Apellidos *"
+                              className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm"
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {addedLapEntries.length > 0 && (
+                  <div className="space-y-3 border-t border-amber-100 pt-3">
+                    <label className="block text-xs font-extrabold text-amber-800">
+                      Nuevos menores en piernas ({addedLapEntries.length}) *
+                    </label>
+                    {addedLapEntries.map((entry, idx) => (
+                      <div
+                        key={`new-lap-${idx}`}
+                        className="rounded-2xl border border-amber-200 bg-amber-50/40 p-3.5 space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-extrabold text-amber-950">
+                            Nuevo menor en piernas {idx + 1} *
+                          </span>
+                          <span className="rounded-full bg-amber-200 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+                            Sin asiento ni entradas
+                          </span>
+                        </div>
+                        <div className="grid gap-2.5 sm:grid-cols-2">
+                          <input
+                            type="text"
+                            required
+                            value={entry.firstName}
+                            onChange={(e) => {
+                              const next = [...addedLapEntries];
+                              next[idx] = { ...entry, firstName: e.target.value };
+                              setAddedLapEntries(next);
+                              setSaveError('');
+                            }}
+                            placeholder="Nombre(s) *"
+                            className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm"
+                          />
+                          <input
+                            type="text"
+                            required
+                            value={entry.lastName}
+                            onChange={(e) => {
+                              const next = [...addedLapEntries];
+                              next[idx] = { ...entry, lastName: e.target.value };
+                              setAddedLapEntries(next);
+                              setSaveError('');
+                            }}
+                            placeholder="Apellidos *"
+                            className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm"
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Resumen económico en vivo si agregó personas o cambió hospedaje */}
+              {hasSeatOrRoomChanges && (
+                <div className="space-y-2 rounded-2xl border-2 border-blue-200 bg-blue-50/50 p-4 text-xs text-slate-800">
+                  <p className="text-sm font-black text-blue-950">
+                    Nuevo resumen de tu reservación
+                  </p>
+                  <div className="flex justify-between">
+                    <span>Total anterior ({selectedReservation.seats || 1} asiento(s))</span>
+                    <span className="font-bold">{formatMXN(effectiveTotal)}</span>
+                  </div>
+                  {editPricingSummary.addedSeatsCost > 0 && (
+                    <div className="flex justify-between text-blue-900 font-bold">
+                      <span>Lugares adicionales (+{editPeopleTotals.addedPaidSeats})</span>
+                      <span>+{formatMXN(editPricingSummary.addedSeatsCost)}</span>
+                    </div>
+                  )}
+                  {editPricingSummary.extraLodgingDiff !== 0 && (
+                    <div className="flex justify-between font-bold text-indigo-900">
+                      <span>Ajuste de hospedaje por nuevo acomodo</span>
+                      <span>
+                        {editPricingSummary.extraLodgingDiff > 0 ? '+' : '−'}
+                        {formatMXN(Math.abs(editPricingSummary.extraLodgingDiff))}
+                      </span>
+                    </div>
+                  )}
+                  <div className="flex justify-between border-t border-blue-200 pt-2 text-sm font-black text-slate-900">
+                    <span>Nuevo total ({editPeopleTotals.totalPaidSeats} asiento(s))</span>
+                    <span>{formatMXN(editPricingSummary.projectedTotal)}</span>
+                  </div>
+                  <div className="flex justify-between text-emerald-800 font-bold">
+                    <span>Ya abonado</span>
+                    <span>{formatMXN(effectivePaid)}</span>
+                  </div>
+                  <div className="flex justify-between text-amber-800 font-black">
+                    <span>Nuevo saldo pendiente por liquidar</span>
+                    <span>{formatMXN(Math.max(0, editPricingSummary.projectedTotal - effectivePaid))}</span>
+                  </div>
+                  {editPricingSummary.addedMinDeposit > 0 && (
+                    <p className="rounded-xl bg-amber-100 px-3 py-2 text-[11px] font-bold text-amber-950">
+                      Anticipo sugerido para apartar los nuevos lugares: {formatMXN(editPricingSummary.addedMinDeposit)}. Después de guardar podrás subir tu comprobante en "Registrar un abono".
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {saveError && (
+                <p className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-bold text-rose-700">
+                  {saveError}
+                </p>
+              )}
+
+              {saveMessage && (
+                <div className="space-y-2 rounded-2xl border border-emerald-300 bg-emerald-50 p-3.5 text-xs font-bold text-emerald-900">
+                  <p>{saveMessage}</p>
+                  {lastAddedSeatsSaved > 0 && remainingAmount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => switchCheckSubView('abono')}
+                      className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-extrabold text-white hover:bg-emerald-700"
+                      style={{ cursor: 'pointer' }}
+                    >
+                      Subir comprobante de anticipo / abono ahora →
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={savingChanges}
+                className="w-full rounded-2xl bg-blue-600 py-3.5 text-sm font-extrabold text-white shadow-sm hover:bg-blue-700 disabled:opacity-60"
+                style={{ cursor: 'pointer' }}
+              >
+                {savingChanges
+                  ? 'Guardando cambios...'
+                  : editPeopleTotals.addedPaidSeats > 0
+                  ? `Guardar cambios y agregar ${editPeopleTotals.addedPaidSeats} lugar${editPeopleTotals.addedPaidSeats === 1 ? '' : 'es'}`
+                  : 'Guardar cambios'}
+              </button>
             </div>
-
-            {saveError && (
-              <p className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-bold text-rose-700">
-                {saveError}
-              </p>
-            )}
-
-            {saveMessage && (
-              <p className="rounded-xl bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-800">
-                {saveMessage}
-              </p>
-            )}
-
-            <button
-              type="submit"
-              disabled={savingChanges}
-              className="w-full rounded-2xl bg-blue-600 py-3 text-sm font-extrabold text-white shadow-sm hover:bg-blue-700 disabled:opacity-60"
-              style={{ cursor: 'pointer' }}
-            >
-              {savingChanges ? 'Guardando cambios...' : 'Guardar cambios'}
-            </button>
           </form>
         );
       })()}
@@ -1968,7 +3358,7 @@ export default function CheckReservation({
                 <a
                   href={buildWhatsAppConfirmationUrl({
                     phone: BRAND_INFO.phone || '2381280864',
-                    message: `Hola ${BRAND_INFO.agencyName}, acabo de registrar un abono de ${formatMXN(abonoSuccess.amount)} para mi reservación ${abonoSuccess.folio} (${selectedReservation.tour_title}).\n\nEnlace de mi reservación:\n${directLink}`,
+                    message: `Hola ${BRAND_INFO.agencyName}, acabo de registrar un abono de ${formatMXN(abonoSuccess.amount)} para mi reservación ${abonoSuccess.folio} (${selectedReservation.tour_title}${departureDateVal ? ` · ${formatDateES(departureDateVal)}` : ''}).\n\nEnlace de mi reservación:\n${directLink}`,
                   })}
                   target="_blank"
                   rel="noreferrer"

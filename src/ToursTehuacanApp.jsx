@@ -1101,6 +1101,8 @@ export default function ToursTehuacanApp() {
                 initialMode={checkInitialMode}
                 tours={orderedTours}
                 tourDates={tourDates}
+                reservations={reservations}
+                promoCodes={promoCodes}
                 mediaList={mediaList}
                 activeTicketTemplateId={activeTicketTemplateId}
                 activeBankAccountId={activeBankAccountId}

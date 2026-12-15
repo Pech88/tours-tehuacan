@@ -21,6 +21,25 @@ export function formatMXN(amount) {
   }).format(num);
 }
 
+export function formatDateDMY(isoOrDate) {
+  if (!isoOrDate) return '';
+  const raw = String(isoOrDate).trim();
+  const isoMatch = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoMatch) {
+    return `${isoMatch[3]}/${isoMatch[2]}/${isoMatch[1]}`;
+  }
+  const dmyMatch = raw.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+  if (dmyMatch) {
+    return `${dmyMatch[1]}/${dmyMatch[2]}/${dmyMatch[3]}`;
+  }
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw;
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const yyyy = d.getFullYear();
+  return `${dd}/${mm}/${yyyy}`;
+}
+
 export function isLodgingInclusion(text) {
   return String(text || '').toLowerCase().includes('hospedaje');
 }
@@ -1113,7 +1132,7 @@ export function validatePromoCode({
     return {
       valid: false,
       promo: matched,
-      reason: `El código ${matched.code} venció el ${matched.expires_at}.`,
+      reason: `El código ${matched.code} venció el ${formatDateDMY(matched.expires_at)}.`,
     };
   }
 

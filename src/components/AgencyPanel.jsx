@@ -15,6 +15,7 @@ import {
 } from '../lib/contractGenerator';
 import {
   formatMXN,
+  formatDateDMY,
   DEFAULT_INCLUSIONS,
   isLodgingInclusion,
   tourHasLodging,
@@ -618,6 +619,9 @@ export default function AgencyPanel({
   const [copiedKey, setCopiedKey] = useState('');
   const [excelDetailId, setExcelDetailId] = useState(null);
 
+  // Editor manual completo de cualquier dato de una reservación
+  const [resEditModal, setResEditModal] = useState(null);
+
   // Wrappers de navegación con History API real (cada apertura crea una entrada genuina)
   const openPreviewModal = (nextModal) => {
     if (!nextModal?.url) {
@@ -683,6 +687,223 @@ export default function AgencyPanel({
       navHistory.pop('agency:excelDetail', () => setExcelDetailId(null));
     } else {
       setExcelDetailId(null);
+    }
+  };
+
+  const openFullResEditor = (res) => {
+    if (!res) return;
+    clearMessages();
+    const rawAttendees = Array.isArray(res.attendee_names)
+      ? res.attendee_names.map((x) => String(x || ''))
+      : String(res.attendee_names || '')
+          .split(',')
+          .map((x) => x.trim())
+          .filter(Boolean);
+    const rawRooms = Array.isArray(res.room_arrangement)
+      ? res.room_arrangement.map((r, idx) => ({
+          room_number: idx + 1,
+          occupancy: Number(r?.occupancy) || 1,
+          mode: r?.mode || 'private',
+          notes: String(r?.notes || ''),
+        }))
+      : [];
+    const currentMethod = getReservationPaymentMethod(res);
+    const currentAdults = Number(res.adult_seats ?? res.totalSeats ?? 1) || 0;
+    const currentChildren = Number(res.child_seats ?? 0) || 0;
+    const currentLap = Number(res.lap_infants ?? 0) || 0;
+
+    if (!resEditModal) {
+      navHistory?.push('agency:resEdit', () => setResEditModal(null));
+    }
+    setResEditModal({
+      id: res.id,
+      originalRes: res,
+      folio: String(res.folio || ''),
+      holder_name: String(res.holder_name || ''),
+      phone: String(res.phone || ''),
+      email: String(res.email || ''),
+      emergency_contact: String(res.emergency_contact || ''),
+      tour_id: res.tour_id ? String(res.tour_id) : '',
+      tour_title: String(res.tourTitle || res.tour_title || ''),
+      tour_date_id: res.tour_date_id ? String(res.tour_date_id) : '',
+      selected_departure_date: String(res.departureDate || '').slice(0, 10),
+      return_date: String(res.return_date || '').slice(0, 10),
+      return_time: String(res.return_time || ''),
+      transport_type: String(res.transport_type || res.tour?.transport_type || 'Autobús'),
+      adult_seats: String(currentAdults),
+      child_seats: String(currentChildren),
+      lap_infants: String(currentLap),
+      payment_method: currentMethod,
+      promo_code_used: String(res.promo_code_used || ''),
+      adult_unit_price: String(res.adult_unit_price ?? ''),
+      child_unit_price: String(res.child_unit_price ?? ''),
+      total_amount: String(res.finalTotal ?? 0),
+      total_paid: String(res.effectivePaid ?? 0),
+      status: String(res.status || 'confirmada'),
+      hotel_name: String(res.hotel_name || ''),
+      hotel_stars: res.hotel_stars ? String(res.hotel_stars) : '',
+      hotel_address: String(res.hotel_address || ''),
+      room_summary: String(res.room_summary || ''),
+      room_arrangement: rawRooms,
+      attendee_names: rawAttendees.length > 0 ? rawAttendees : [String(res.holder_name || '')],
+      agency_notes: String(res.agency_notes || ''),
+    });
+  };
+
+  const closeFullResEditor = () => {
+    if (navHistory) {
+      navHistory.pop('agency:resEdit', () => setResEditModal(null));
+    } else {
+      setResEditModal(null);
+    }
+  };
+
+  const handleSaveFullResEdit = async (e) => {
+    e.preventDefault();
+    if (!resEditModal) return;
+    clearMessages();
+
+    const cleanHolder = resEditModal.holder_name.trim();
+    if (!cleanHolder) {
+      setErrorMsg('El nombre del titular no puede quedar vacío.');
+      return;
+    }
+
+    const adultsNum = Math.max(0, Math.floor(Number(resEditModal.adult_seats) || 0));
+    const childrenNum = Math.max(0, Math.floor(Number(resEditModal.child_seats) || 0));
+    const lapNum = Math.max(0, Math.floor(Number(resEditModal.lap_infants) || 0));
+    const totalSeatsNum = Math.max(1, adultsNum + childrenNum);
+    const totalAmtNum = Math.max(0, Number(resEditModal.total_amount) || 0);
+    const totalPaidNum = Math.max(0, Number(resEditModal.total_paid) || 0);
+    const adultUnitNum = Math.max(0, Number(resEditModal.adult_unit_price) || 0);
+    const childUnitNum = Math.max(0, Number(resEditModal.child_unit_price) || 0);
+
+    const cleanedAttendees = (resEditModal.attendee_names || [])
+      .map((n) => String(n || '').trim())
+      .filter(Boolean);
+    const cleanedRooms = (resEditModal.room_arrangement || []).map((r, idx) => ({
+      room_number: idx + 1,
+      occupancy: Math.max(1, Math.min(4, Math.floor(Number(r.occupancy) || 1))),
+      mode: r.mode === 'shared' ? 'shared' : 'private',
+      notes: String(r.notes || '').trim(),
+    }));
+
+    const selectedTourObj = resEditModal.tour_id
+      ? toursById[String(resEditModal.tour_id)] || null
+      : null;
+    const offers3Msi = selectedTourObj ? tourOffers3MSI(selectedTourObj) : true;
+    const pm = resEditModal.payment_method === 'card' ? 'card' : 'cash';
+    const pmLabel = formatPaymentMethodLabel(pm, offers3Msi);
+
+    // Actualizar package_selections conservando paquetes si existen y sincronizando método de pago / conteo
+    const origPkgs = Array.isArray(resEditModal.originalRes?.package_selections)
+      ? resEditModal.originalRes.package_selections
+      : [];
+    let nextPackageSelections = [];
+    if (origPkgs.length === 1) {
+      nextPackageSelections = [
+        {
+          ...origPkgs[0],
+          adults: adultsNum,
+          children: childrenNum,
+          seats: totalSeatsNum,
+          adult_unit_price: adultUnitNum || origPkgs[0].adult_unit_price || 0,
+          child_unit_price: childUnitNum || origPkgs[0].child_unit_price || 0,
+          subtotal: totalAmtNum,
+          payment_method: pm,
+          payment_method_label: pmLabel,
+        },
+      ];
+    } else if (origPkgs.length > 1) {
+      nextPackageSelections = origPkgs.map((p) => ({
+        ...p,
+        payment_method: pm,
+        payment_method_label: pmLabel,
+      }));
+    } else {
+      nextPackageSelections = [
+        {
+          package_id: 'default',
+          package_name: 'Tarifa general',
+          includes_lodging: Boolean(resEditModal.hotel_name || resEditModal.room_summary),
+          adults: adultsNum,
+          children: childrenNum,
+          seats: totalSeatsNum,
+          adult_unit_price: adultUnitNum,
+          child_unit_price: childUnitNum,
+          min_deposit_per_seat: 0,
+          subtotal: totalAmtNum,
+          payment_method: pm,
+          payment_method_label: pmLabel,
+        },
+      ];
+    }
+
+    const nextFinancialStatus = computeFinancialStatus(totalAmtNum, totalPaidNum);
+    const chosenStatus = String(resEditModal.status || '').trim() || (
+      nextFinancialStatus === 'Liquidada' ? 'liquidada' : 'confirmada'
+    );
+    const starsNum =
+      resEditModal.hotel_stars !== '' && Number(resEditModal.hotel_stars) > 0
+        ? Math.min(5, Math.max(1, Math.floor(Number(resEditModal.hotel_stars))))
+        : null;
+
+    setBusy(true);
+    try {
+      const updateObj = {
+        folio: resEditModal.folio.trim() || resEditModal.originalRes?.folio,
+        holder_name: cleanHolder,
+        phone: resEditModal.phone.trim(),
+        email: resEditModal.email.trim(),
+        emergency_contact: resEditModal.emergency_contact.trim(),
+        tour_id: resEditModal.tour_id || null,
+        tour_title: resEditModal.tour_title.trim() || selectedTourObj?.title || 'Viaje',
+        tour_date_id: resEditModal.tour_date_id || null,
+        selected_departure_date: resEditModal.selected_departure_date || null,
+        return_date: resEditModal.return_date || null,
+        return_time: resEditModal.return_time.trim(),
+        transport_type: resEditModal.transport_type.trim() || 'Autobús',
+        seats: totalSeatsNum,
+        adult_seats: adultsNum,
+        child_seats: childrenNum,
+        lap_infants: lapNum,
+        attendee_names: cleanedAttendees,
+        promo_code_used: resEditModal.promo_code_used.trim().toUpperCase() || null,
+        adult_unit_price: adultUnitNum,
+        child_unit_price: childUnitNum,
+        total_amount: totalAmtNum,
+        total_paid: totalPaidNum,
+        financial_status: nextFinancialStatus,
+        status: chosenStatus,
+        hotel_name: resEditModal.hotel_name.trim(),
+        hotel_stars: starsNum,
+        hotel_address: resEditModal.hotel_address.trim(),
+        room_arrangement: cleanedRooms,
+        room_summary: resEditModal.room_summary.trim(),
+        package_selections: nextPackageSelections,
+        agency_notes: resEditModal.agency_notes || '',
+        reviewed_by_agency: true,
+      };
+
+      const { error } = await supabase
+        .from('reservations')
+        .update(updateObj)
+        .eq('id', resEditModal.id);
+
+      if (error) throw error;
+
+      setManualEdits((prev) => {
+        const copy = { ...prev };
+        delete copy[resEditModal.id];
+        return copy;
+      });
+      closeFullResEditor();
+      setFeedback(`Reservación ${updateObj.folio} actualizada completamente.`);
+      await onRefreshAll?.();
+    } catch (err) {
+      setErrorMsg(err?.message || 'No se pudieron guardar los cambios de la reservación.');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -1028,6 +1249,7 @@ export default function AgencyPanel({
         r.emergency_contact,
         r.tourTitle,
         r.departureDate,
+        formatDateDMY(r.departureDate),
         r.attendeesText,
         r.promo_code_used,
       ]
@@ -1096,7 +1318,7 @@ export default function AgencyPanel({
       `Hola ${res.holder_name || ''}, te saludamos de ${BRAND_INFO.agencyName}.`,
       'Te compartimos el resumen actualizado de tu reservación:',
       `• Folio: ${res.folio || ''}`,
-      `• Viaje: ${res.tourTitle}${res.departureDate ? ` (${res.departureDate})` : ''}`,
+      `• Viaje: ${res.tourTitle}${res.departureDate ? ` (${formatDateDMY(res.departureDate)})` : ''}`,
       `• Asientos: ${res.totalSeats}`,
       `• Total del viaje: ${formatMXN(res.finalTotal)}`,
       `• Total abonado: ${formatMXN(res.effectivePaid)}`,
@@ -1137,7 +1359,7 @@ export default function AgencyPanel({
         ? `¡Confirmamos que tu ${paymentKind} ha sido verificado y tu reservación quedó LIQUIDADA!`
         : `Confirmamos que tu ${paymentKind} ha sido verificado y aplicado a tu reservación:`,
       `• Folio: ${res.folio || ''}`,
-      `• Viaje: ${res.tourTitle}${res.departureDate ? ` (${res.departureDate})` : ''}`,
+      `• Viaje: ${res.tourTitle}${res.departureDate ? ` (${formatDateDMY(res.departureDate)})` : ''}`,
       `• Monto verificado: ${formatMXN(confirmedAmt)}`,
       `• Total abonado: ${formatMXN(totalPaid)} de ${formatMXN(totalAmount)}`,
       isPaidInFull
@@ -1543,7 +1765,7 @@ export default function AgencyPanel({
       const cap = getDateCapacityInfo(target, reservations);
       if (cap.occupiedSeats > 0) {
         setErrorMsg(
-          `No puedes borrar la fecha ${target.departure_date} porque ya tiene ${cap.occupiedSeats} asiento(s) reservado(s). Puedes desactivarla en su lugar.`
+          `No puedes borrar la fecha ${formatDateDMY(target.departure_date)} porque ya tiene ${cap.occupiedSeats} asiento(s) reservado(s). Puedes desactivarla en su lugar.`
         );
         return;
       }
@@ -1739,13 +1961,13 @@ export default function AgencyPanel({
       const dt = validDates[i];
       if (!String(dt.return_date || '').trim() || !String(dt.return_time || '').trim()) {
         setErrorMsg(
-          `Completa la fecha y hora aproximada de regreso en la Fecha ${i + 1} (${dt.departure_date}).`
+          `Completa la fecha y hora aproximada de regreso en la Fecha ${i + 1} (${formatDateDMY(dt.departure_date)}).`
         );
         return;
       }
       if (dt.return_date < dt.departure_date) {
         setErrorMsg(
-          `En la Fecha ${i + 1}, la fecha de regreso (${dt.return_date}) no puede ser anterior a la salida (${dt.departure_date}).`
+          `En la Fecha ${i + 1}, la fecha de regreso (${formatDateDMY(dt.return_date)}) no puede ser anterior a la salida (${formatDateDMY(dt.departure_date)}).`
         );
         return;
       }
@@ -2776,7 +2998,7 @@ export default function AgencyPanel({
               {res.holder_name || 'Sin nombre'}
             </h3>
             <p className="text-sm text-slate-600">
-              {res.tourTitle} {res.departureDate ? `(${res.departureDate})` : ''}
+              {res.tourTitle} {res.departureDate ? `(${formatDateDMY(res.departureDate)})` : ''}
             </p>
           </div>
 
@@ -2822,6 +3044,14 @@ export default function AgencyPanel({
                 {copiedKey === `res-link-${res.id}` ? '✓ Enlace copiado' : 'Copiar enlace cliente'}
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => openFullResEditor(res)}
+              className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-900 hover:bg-amber-100"
+              title="Modificar cualquier dato de esta reservación manualmente"
+            >
+              ✏️ Editar datos
+            </button>
             <button
               type="button"
               disabled={downloadingContractId === res.id}
@@ -3582,7 +3812,7 @@ export default function AgencyPanel({
                         {res.holder_name || 'Sin nombre'}
                       </p>
                       <p className="text-xs text-slate-600">
-                        {res.tourTitle} {res.departureDate ? `· ${res.departureDate}` : ''}
+                        {res.tourTitle} {res.departureDate ? `· ${formatDateDMY(res.departureDate)}` : ''}
                       </p>
                       <div className="mt-2 flex items-center justify-between text-xs text-slate-700">
                         <span>
@@ -3713,7 +3943,7 @@ export default function AgencyPanel({
                   <option value="ALL">Todas las fechas</option>
                   {excelAvailableDates.map((dt) => (
                     <option key={dt} value={dt}>
-                      {dt}
+                      {formatDateDMY(dt)}
                     </option>
                   ))}
                 </select>
@@ -3749,7 +3979,7 @@ export default function AgencyPanel({
                         <div className="min-w-0">
                           <p className="font-semibold text-slate-900">{r.tourTitle}</p>
                           {r.departureDate && (
-                            <p className="text-[11px] text-slate-500">{r.departureDate}</p>
+                            <p className="text-[11px] text-slate-500">{formatDateDMY(r.departureDate)}</p>
                           )}
                         </div>
                       </td>
@@ -5842,7 +6072,7 @@ export default function AgencyPanel({
                         </span>
                         <span className="rounded-lg bg-slate-100 px-2 py-0.5 font-medium">
                           Vigencia:{' '}
-                          <strong>{pc.expires_at ? `Hasta ${pc.expires_at}` : 'Sin vencimiento'}</strong>
+                          <strong>{pc.expires_at ? `Hasta ${formatDateDMY(pc.expires_at)}` : 'Sin vencimiento'}</strong>
                         </span>
                       </div>
 
@@ -6208,11 +6438,11 @@ export default function AgencyPanel({
                         >
                           <div>
                             <p className="font-bold text-slate-900">
-                              Salida: {d.departure_date} · {d.departure_time || 'Hora por definir'}
+                              Salida: {formatDateDMY(d.departure_date)} · {d.departure_time || 'Hora por definir'}
                             </p>
                             {d.return_date && (
                               <p className="text-[11px] font-semibold text-slate-700">
-                                Regreso aprox.: {d.return_date}
+                                Regreso aprox.: {formatDateDMY(d.return_date)}
                                 {d.return_time ? ` · ${d.return_time}` : ''}
                               </p>
                             )}
@@ -6316,7 +6546,7 @@ export default function AgencyPanel({
                 </h3>
                 <p className="text-xs text-slate-600">
                   {excelDetailRes.tourTitle}
-                  {excelDetailRes.departureDate ? ` · ${excelDetailRes.departureDate}` : ''}
+                  {excelDetailRes.departureDate ? ` · ${formatDateDMY(excelDetailRes.departureDate)}` : ''}
                 </p>
               </div>
               <button
@@ -6332,7 +6562,7 @@ export default function AgencyPanel({
               {[
                 { key: 'folio', label: 'Folio', display: excelDetailRes.folio || '—', copy: excelDetailRes.folio || '' },
                 { key: 'tour', label: 'Tour', display: excelDetailRes.tourTitle, copy: excelDetailRes.tourTitle },
-                { key: 'date', label: 'Fecha de salida', display: excelDetailRes.departureDate || '—', copy: excelDetailRes.departureDate || '' },
+                { key: 'date', label: 'Fecha de salida', display: formatDateDMY(excelDetailRes.departureDate) || '—', copy: formatDateDMY(excelDetailRes.departureDate) || '' },
                 { key: 'holder', label: 'Titular', display: excelDetailRes.holder_name || '—', copy: excelDetailRes.holder_name || '' },
                 { key: 'phone', label: 'Teléfono / WhatsApp', display: excelDetailRes.phone || '—', copy: excelDetailRes.phone || '' },
                 { key: 'email', label: 'Correo', display: excelDetailRes.email || '—', copy: excelDetailRes.email || '' },
@@ -6573,6 +6803,686 @@ export default function AgencyPanel({
           </div>
         </div>
       )}
+
+      {/* Modal de Edición Manual Completa de Reservación */}
+      {resEditModal && (() => {
+        const datesForChosenTour = resEditModal.tour_id
+          ? tourDates.filter((d) => String(d.tour_id) === String(resEditModal.tour_id))
+          : [];
+        const calcAdults = Math.max(0, Math.floor(Number(resEditModal.adult_seats) || 0));
+        const calcChildren = Math.max(0, Math.floor(Number(resEditModal.child_seats) || 0));
+        const calcSeats = Math.max(1, calcAdults + calcChildren);
+
+        return (
+          <div
+            onClick={closeFullResEditor}
+            style={{
+              position: 'fixed',
+              inset: 0,
+              zIndex: 88,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              backgroundColor: 'rgba(15, 23, 42, 0.7)',
+              padding: '16px',
+            }}
+          >
+            <form
+              onSubmit={handleSaveFullResEdit}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-3xl space-y-5 rounded-2xl bg-white p-5 shadow-2xl sm:p-6"
+              style={{ maxHeight: '92vh', overflowY: 'auto' }}
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-3">
+                <div>
+                  <span className="inline-block rounded-full bg-amber-100 px-2.5 py-0.5 text-[10px] font-extrabold text-amber-900">
+                    Edición manual completa
+                  </span>
+                  <h3 className="mt-1 text-lg font-black text-slate-900">
+                    Modificar reservación · {resEditModal.folio}
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Corrige cualquier dato del titular, viaje, fecha, lugares, tarifas, asistentes o habitaciones.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={closeFullResEditor}
+                  className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white"
+                >
+                  Cerrar
+                </button>
+              </div>
+
+              {/* 1. Datos del titular */}
+              <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
+                <p className="text-xs font-extrabold uppercase tracking-wide text-slate-600">
+                  1. Titular y contacto
+                </p>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700">
+                      Nombre completo del titular *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={resEditModal.holder_name}
+                      onChange={(e) =>
+                        setResEditModal((p) => ({ ...p, holder_name: e.target.value }))
+                      }
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700">
+                      Folio
+                    </label>
+                    <input
+                      type="text"
+                      value={resEditModal.folio}
+                      onChange={(e) =>
+                        setResEditModal((p) => ({
+                          ...p,
+                          folio: e.target.value.toUpperCase().replace(/\s+/g, ''),
+                        }))
+                      }
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-xs font-bold"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700">
+                      WhatsApp / Teléfono
+                    </label>
+                    <input
+                      type="text"
+                      value={resEditModal.phone}
+                      onChange={(e) =>
+                        setResEditModal((p) => ({ ...p, phone: e.target.value }))
+                      }
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700">
+                      Correo electrónico
+                    </label>
+                    <input
+                      type="email"
+                      value={resEditModal.email}
+                      onChange={(e) =>
+                        setResEditModal((p) => ({ ...p, email: e.target.value }))
+                      }
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-[11px] font-bold text-slate-700">
+                      Contacto de emergencia
+                    </label>
+                    <input
+                      type="text"
+                      value={resEditModal.emergency_contact}
+                      onChange={(e) =>
+                        setResEditModal((p) => ({ ...p, emergency_contact: e.target.value }))
+                      }
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* 2. Viaje, fecha y transporte */}
+              <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
+                <p className="text-xs font-extrabold uppercase tracking-wide text-slate-600">
+                  2. Viaje, fecha y transporte
+                </p>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700">
+                      Tour asignado
+                    </label>
+                    <select
+                      value={resEditModal.tour_id}
+                      onChange={(e) => {
+                        const nextTourId = e.target.value;
+                        const foundT = toursById[String(nextTourId)] || null;
+                        setResEditModal((p) => ({
+                          ...p,
+                          tour_id: nextTourId,
+                          tour_title: foundT ? foundT.title : p.tour_title,
+                          transport_type: foundT?.transport_type || p.transport_type,
+                          hotel_name: foundT?.hotel_name ?? p.hotel_name,
+                          hotel_stars: foundT?.hotel_stars ? String(foundT.hotel_stars) : p.hotel_stars,
+                          hotel_address: foundT?.hotel_address ?? p.hotel_address,
+                          tour_date_id: '',
+                        }));
+                      }}
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
+                    >
+                      <option value="">Sin vincular / Tour eliminado</option>
+                      {orderedTours.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.title}{t.is_active === false ? ' (Archivado)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700">
+                      Título del viaje (como aparece en boleto/contrato)
+                    </label>
+                    <input
+                      type="text"
+                      value={resEditModal.tour_title}
+                      onChange={(e) =>
+                        setResEditModal((p) => ({ ...p, tour_title: e.target.value }))
+                      }
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
+                    />
+                  </div>
+
+                  {datesForChosenTour.length > 0 && (
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] font-bold text-slate-700">
+                        Cambiar a una fecha configurada del tour (opcional)
+                      </label>
+                      <select
+                        value={resEditModal.tour_date_id}
+                        onChange={(e) => {
+                          const nextDateId = e.target.value;
+                          const foundD = datesForChosenTour.find(
+                            (d) => String(d.id) === String(nextDateId)
+                          );
+                          setResEditModal((p) => ({
+                            ...p,
+                            tour_date_id: nextDateId,
+                            selected_departure_date: foundD?.departure_date || p.selected_departure_date,
+                            return_date: foundD?.return_date || p.return_date,
+                            return_time: foundD?.return_time || p.return_time,
+                          }));
+                        }}
+                        className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
+                      >
+                        <option value="">Personalizada / sin cambiar vínculo</option>
+                        {datesForChosenTour.map((d) => (
+                          <option key={d.id} value={d.id}>
+                            {formatDateDMY(d.departure_date)} · {d.departure_time || 'Hora por definir'}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700">
+                      Fecha de salida ({formatDateDMY(resEditModal.selected_departure_date) || 'dd/mm/aaaa'})
+                    </label>
+                    <input
+                      type="date"
+                      value={resEditModal.selected_departure_date}
+                      onChange={(e) =>
+                        setResEditModal((p) => ({ ...p, selected_departure_date: e.target.value }))
+                      }
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700">
+                      Fecha de regreso ({formatDateDMY(resEditModal.return_date) || 'opcional'})
+                    </label>
+                    <input
+                      type="date"
+                      value={resEditModal.return_date}
+                      onChange={(e) =>
+                        setResEditModal((p) => ({ ...p, return_date: e.target.value }))
+                      }
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700">
+                      Hora aprox. regreso
+                    </label>
+                    <input
+                      type="text"
+                      value={resEditModal.return_time}
+                      onChange={(e) =>
+                        setResEditModal((p) => ({ ...p, return_time: e.target.value }))
+                      }
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700">
+                      Tipo de transporte
+                    </label>
+                    <select
+                      value={resEditModal.transport_type}
+                      onChange={(e) =>
+                        setResEditModal((p) => ({ ...p, transport_type: e.target.value }))
+                      }
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
+                    >
+                      {TRANSPORT_TYPE_OPTIONS.map((opt) => (
+                        <option key={opt} value={opt}>
+                          {opt}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              {/* 3. Lugares, método de pago y montos */}
+              <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs font-extrabold uppercase tracking-wide text-slate-600">
+                    3. Lugares, método de pago y montos ({calcSeats} asiento{calcSeats === 1 ? '' : 's'})
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const aPrice = Number(resEditModal.adult_unit_price) || 0;
+                      const cPrice = Number(resEditModal.child_unit_price) || 0;
+                      const computed = calcAdults * aPrice + calcChildren * cPrice;
+                      if (computed > 0) {
+                        setResEditModal((p) => ({ ...p, total_amount: String(computed) }));
+                      }
+                    }}
+                    className="rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-bold text-blue-800 hover:bg-blue-100"
+                  >
+                    Calcular total (adultos + niños)
+                  </button>
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700">Adultos</label>
+                    <input
+                      type="number"
+                      min="0"
+                      value={resEditModal.adult_seats}
+                      onChange={(e) =>
+                        setResEditModal((p) => ({ ...p, adult_seats: e.target.value }))
+                      }
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700">Niños (≤10 años)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      value={resEditModal.child_seats}
+                      onChange={(e) =>
+                        setResEditModal((p) => ({ ...p, child_seats: e.target.value }))
+                      }
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700">Niños en piernas</label>
+                    <input
+                      type="number"
+                      min="0"
+                      value={resEditModal.lap_infants}
+                      onChange={(e) =>
+                        setResEditModal((p) => ({ ...p, lap_infants: e.target.value }))
+                      }
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700">Método de pago</label>
+                    <select
+                      value={resEditModal.payment_method}
+                      onChange={(e) =>
+                        setResEditModal((p) => ({ ...p, payment_method: e.target.value }))
+                      }
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold"
+                    >
+                      <option value="cash">Efectivo / Transferencia / Depósito</option>
+                      <option value="card">Tarjeta de crédito/débito</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700">Código aplicado</label>
+                    <input
+                      type="text"
+                      placeholder="Vacío si no aplica"
+                      value={resEditModal.promo_code_used}
+                      onChange={(e) =>
+                        setResEditModal((p) => ({
+                          ...p,
+                          promo_code_used: e.target.value.toUpperCase().replace(/\s+/g, ''),
+                        }))
+                      }
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-xs font-bold uppercase"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700">Estado de reserva</label>
+                    <select
+                      value={resEditModal.status}
+                      onChange={(e) =>
+                        setResEditModal((p) => ({ ...p, status: e.target.value }))
+                      }
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold"
+                    >
+                      <option value="pendiente_confirmacion">Pendiente de confirmación</option>
+                      <option value="confirmada">Confirmada / Apartada</option>
+                      <option value="liquidada">Liquidada</option>
+                      <option value="cancelada">Cancelada (libera lugares)</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700">Precio unit. Adulto ($)</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={resEditModal.adult_unit_price}
+                      onChange={(e) =>
+                        setResEditModal((p) => ({ ...p, adult_unit_price: e.target.value }))
+                      }
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700">Precio unit. Niño ($)</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={resEditModal.child_unit_price}
+                      onChange={(e) =>
+                        setResEditModal((p) => ({ ...p, child_unit_price: e.target.value }))
+                      }
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <div className="hidden sm:block" />
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700">Total de reservación ($) *</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      required
+                      value={resEditModal.total_amount}
+                      onChange={(e) =>
+                        setResEditModal((p) => ({ ...p, total_amount: e.target.value }))
+                      }
+                      className="mt-1 w-full rounded-xl border border-blue-300 bg-white px-3 py-2 text-xs font-black text-slate-900"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700">Abonado confirmado ($) *</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      required
+                      value={resEditModal.total_paid}
+                      onChange={(e) =>
+                        setResEditModal((p) => ({ ...p, total_paid: e.target.value }))
+                      }
+                      className="mt-1 w-full rounded-xl border border-emerald-300 bg-white px-3 py-2 text-xs font-black text-emerald-800"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* 4. Lista de asistentes */}
+              <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs font-extrabold uppercase tracking-wide text-slate-600">
+                    4. Nombres de asistentes ({resEditModal.attendee_names.length})
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setResEditModal((p) => ({
+                        ...p,
+                        attendee_names: [...p.attendee_names, ''],
+                      }))
+                    }
+                    className="rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-blue-700"
+                  >
+                    + Agregar asistente
+                  </button>
+                </div>
+                <div className="space-y-2">
+                  {resEditModal.attendee_names.map((attName, idx) => (
+                    <div key={idx} className="flex items-center gap-2">
+                      <span className="w-6 text-right text-[11px] font-bold text-slate-400">
+                        {idx + 1}.
+                      </span>
+                      <input
+                        type="text"
+                        value={attName}
+                        onChange={(e) => {
+                          const next = [...resEditModal.attendee_names];
+                          next[idx] = e.target.value;
+                          setResEditModal((p) => ({ ...p, attendee_names: next }));
+                        }}
+                        placeholder="Nombre completo (y etiqueta opcional ej. (Niño · 7 años))"
+                        className="flex-1 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setResEditModal((p) => ({
+                            ...p,
+                            attendee_names: p.attendee_names.filter((_, i) => i !== idx),
+                          }))
+                        }
+                        className="rounded-lg bg-rose-100 px-2 py-1 text-xs font-bold text-rose-700 hover:bg-rose-200"
+                        title="Quitar asistente"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* 5. Hospedaje y habitaciones */}
+              <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs font-extrabold uppercase tracking-wide text-slate-600">
+                    5. Hospedaje y acomodo de habitaciones (opcional)
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setResEditModal((p) => ({
+                        ...p,
+                        room_arrangement: [
+                          ...p.room_arrangement,
+                          {
+                            room_number: p.room_arrangement.length + 1,
+                            occupancy: 2,
+                            mode: 'private',
+                            notes: '',
+                          },
+                        ],
+                      }))
+                    }
+                    className="rounded-lg border border-indigo-300 bg-white px-2.5 py-1 text-[11px] font-bold text-indigo-800 hover:bg-indigo-50"
+                  >
+                    + Agregar habitación
+                  </button>
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700">Hotel</label>
+                    <input
+                      type="text"
+                      value={resEditModal.hotel_name}
+                      onChange={(e) =>
+                        setResEditModal((p) => ({ ...p, hotel_name: e.target.value }))
+                      }
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700">Estrellas (1-5)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      max="5"
+                      value={resEditModal.hotel_stars}
+                      onChange={(e) =>
+                        setResEditModal((p) => ({ ...p, hotel_stars: e.target.value }))
+                      }
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700">Dirección hotel</label>
+                    <input
+                      type="text"
+                      value={resEditModal.hotel_address}
+                      onChange={(e) =>
+                        setResEditModal((p) => ({ ...p, hotel_address: e.target.value }))
+                      }
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs"
+                    />
+                  </div>
+                </div>
+
+                {resEditModal.room_arrangement.length > 0 && (
+                  <div className="space-y-2">
+                    {resEditModal.room_arrangement.map((rm, rIdx) => (
+                      <div
+                        key={rIdx}
+                        className="flex flex-wrap items-center gap-2 rounded-xl border border-indigo-200 bg-white p-2.5 text-xs"
+                      >
+                        <span className="font-bold text-indigo-900">Hab. {rIdx + 1}</span>
+                        <select
+                          value={rm.occupancy}
+                          onChange={(e) => {
+                            const next = resEditModal.room_arrangement.map((item, i) =>
+                              i === rIdx ? { ...item, occupancy: Number(e.target.value) } : item
+                            );
+                            setResEditModal((p) => ({
+                              ...p,
+                              room_arrangement: next,
+                              room_summary: formatRoomArrangementSummary(next),
+                            }));
+                          }}
+                          className="rounded-lg border border-slate-300 px-2 py-1 text-xs font-bold"
+                        >
+                          {[1, 2, 3, 4].map((n) => (
+                            <option key={n} value={n}>
+                              {n} pers.
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          value={rm.mode || 'private'}
+                          onChange={(e) => {
+                            const next = resEditModal.room_arrangement.map((item, i) =>
+                              i === rIdx ? { ...item, mode: e.target.value } : item
+                            );
+                            setResEditModal((p) => ({ ...p, room_arrangement: next }));
+                          }}
+                          className="rounded-lg border border-slate-300 px-2 py-1 text-xs"
+                        >
+                          <option value="private">Privada</option>
+                          <option value="shared">Compartida</option>
+                        </select>
+                        <input
+                          type="text"
+                          placeholder="Notas de quiénes se quedan aquí"
+                          value={rm.notes || ''}
+                          onChange={(e) => {
+                            const next = resEditModal.room_arrangement.map((item, i) =>
+                              i === rIdx ? { ...item, notes: e.target.value } : item
+                            );
+                            setResEditModal((p) => ({
+                              ...p,
+                              room_arrangement: next,
+                              room_summary: formatRoomArrangementSummary(next),
+                            }));
+                          }}
+                          className="min-w-[160px] flex-1 rounded-lg border border-slate-300 px-2.5 py-1 text-xs"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = resEditModal.room_arrangement.filter((_, i) => i !== rIdx);
+                            setResEditModal((p) => ({
+                              ...p,
+                              room_arrangement: next,
+                              room_summary: next.length > 0 ? formatRoomArrangementSummary(next) : '',
+                            }));
+                          }}
+                          className="rounded-lg bg-rose-100 px-2 py-1 text-xs font-bold text-rose-700"
+                        >
+                          ×
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700">
+                    Resumen de hospedaje (texto que aparece en contrato)
+                  </label>
+                  <input
+                    type="text"
+                    value={resEditModal.room_summary}
+                    onChange={(e) =>
+                      setResEditModal((p) => ({ ...p, room_summary: e.target.value }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs"
+                  />
+                </div>
+              </div>
+
+              {/* 6. Comentario privado */}
+              <div>
+                <label className="block text-xs font-bold text-slate-700">
+                  Comentario privado de agencia
+                </label>
+                <textarea
+                  rows={2}
+                  value={resEditModal.agency_notes}
+                  onChange={(e) =>
+                    setResEditModal((p) => ({ ...p, agency_notes: e.target.value }))
+                  }
+                  className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2 border-t border-slate-100 pt-3">
+                <button
+                  type="button"
+                  onClick={closeFullResEditor}
+                  className="rounded-xl border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="rounded-xl bg-blue-600 px-5 py-2 text-xs font-extrabold text-white hover:bg-blue-700 disabled:opacity-50"
+                >
+                  {busy ? 'Guardando...' : 'Guardar todos los cambios'}
+                </button>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
 
       {/* Visor de comprobante o imagen (imagen o PDF) */}
       {previewModal.url && (

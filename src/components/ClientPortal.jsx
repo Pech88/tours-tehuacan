@@ -50,11 +50,7 @@ const STEP_LABELS = [
 
 function formatShortTourDate(isoStr) {
   if (!isoStr) return 'Próximamente';
-  const match = String(isoStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (!match) return String(isoStr);
-  const months = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
-  const mIdx = Math.max(0, Math.min(11, Number(match[2]) - 1));
-  return `${Number(match[3])} ${months[mIdx]} ${match[1]}`;
+  return formatDateES(isoStr);
 }
 
 function cleanSpaces(str) {
@@ -2520,7 +2516,7 @@ export default function ClientPortal({
               </div>
             ) : (
               <p className="text-sm text-slate-600">
-                Fecha programada: <strong>{selectedTour.departure_date || 'Por confirmar'}</strong>
+                Fecha programada: <strong>{selectedTour.departure_date ? formatDateES(selectedTour.departure_date) : 'Por confirmar'}</strong>
               </p>
             )}
           </div>
@@ -4183,7 +4179,7 @@ export default function ClientPortal({
                   message: [
                     `Hola ${BRAND_INFO.agencyName}, solicito mi link de pago con tarjeta${pricing.offers3Msi ? ' (3 MSI)' : ''} para reservar:`,
                     `• Titular: ${holderName || 'Cliente'}`,
-                    `• Viaje: ${selectedTour.title}${activeDateObj?.departure_date ? ` (${activeDateObj.departure_date})` : ''}`,
+                    `• Viaje: ${selectedTour.title}${activeDateObj?.departure_date ? ` (${formatDateES(activeDateObj.departure_date)})` : ''}`,
                     `• Lugares: ${totalPaidSeats} asiento(s)`,
                     `• Total tarifa tarjeta: ${formatMXN(pricing.totalAmount)}`,
                     `• Anticipo mínimo: ${formatMXN(pricing.minDepositTotal)}`,

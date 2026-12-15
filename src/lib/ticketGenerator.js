@@ -276,6 +276,25 @@ function formatMoney(value) {
   }).format(num);
 }
 
+function formatDateDMYLocal(isoStr) {
+  if (!isoStr) return '';
+  const raw = String(isoStr).trim();
+  const isoMatch = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoMatch) {
+    return `${isoMatch[3]}/${isoMatch[2]}/${isoMatch[1]}`;
+  }
+  const dmyMatch = raw.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+  if (dmyMatch) {
+    return `${dmyMatch[1]}/${dmyMatch[2]}/${dmyMatch[3]}`;
+  }
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw;
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const yyyy = d.getFullYear();
+  return `${dd}/${mm}/${yyyy}`;
+}
+
 export function buildConfirmationMessageText({
   folio = '',
   holderName = '',
@@ -293,7 +312,7 @@ export function buildConfirmationMessageText({
   const lines = [
     `¡Hola ${holderName || 'viajero'}! Gracias por reservar con ${agencyName}.`,
     `• Folio de reservación: ${folio || 'Por asignar'}`,
-    `• Viaje: ${tourTitle || 'Tour'}${departureDate ? ` (${departureDate})` : ''}`,
+    `• Viaje: ${tourTitle || 'Tour'}${departureDate ? ` (${formatDateDMYLocal(departureDate)})` : ''}`,
     `• Asientos: ${seats || 1}`,
   ];
 
@@ -833,11 +852,7 @@ function fitSingleLine(ctx, text, maxWidth) {
 
 function formatPrettyDate(isoStr) {
   if (!isoStr) return 'Por confirmar';
-  const match = String(isoStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (!match) return String(isoStr);
-  const months = ['ENE', 'FEB', 'MAR', 'ABR', 'MAY', 'JUN', 'JUL', 'AGO', 'SEP', 'OCT', 'NOV', 'DIC'];
-  const mIdx = Math.max(0, Math.min(11, Number(match[2]) - 1));
-  return `${match[3]} ${months[mIdx]} ${match[1]}`;
+  return formatDateDMYLocal(isoStr) || 'Por confirmar';
 }
 
 function extractDestinationTag(tourTitle) {
