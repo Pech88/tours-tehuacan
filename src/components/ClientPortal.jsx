@@ -382,6 +382,7 @@ export default function ClientPortal({
     hasUsableDraft ? initialDraft.signatureDataUrl || '' : ''
   );
   const [receiptFile, setReceiptFile] = useState(null);
+  const [cardManualMode, setCardManualMode] = useState(false);
   const [reportedDeposit, setReportedDeposit] = useState(() =>
     hasUsableDraft ? String(initialDraft.reportedDeposit || '') : ''
   );
@@ -1489,7 +1490,28 @@ export default function ClientPortal({
       setStepError('No hay fecha de salida disponible para este viaje.');
       return;
     }
-    if (!receiptFile) {
+
+    const isClipOnlineFlow = paymentMethod === 'card' && !cardManualMode;
+    const payAmountNum = Math.round((Number(reportedDeposit) || 0) * 100) / 100;
+
+    if (isClipOnlineFlow) {
+      const minRequired =
+        pricing.minDepositTotal > 0
+          ? Math.min(pricing.minDepositTotal, pricing.totalAmount)
+          : 1;
+      if (!payAmountNum || payAmountNum < minRequired) {
+        setStepError(
+          `Ingresa un monto a pagar con tarjeta de al menos ${formatMXN(minRequired)}.`
+        );
+        return;
+      }
+      if (pricing.totalAmount > 0 && payAmountNum > pricing.totalAmount + 0.01) {
+        setStepError(
+          `El monto a pagar no puede superar el total del viaje (${formatMXN(pricing.totalAmount)}).`
+        );
+        return;
+      }
+    } else if (!receiptFile) {
       setStepError('Adjunta la foto o PDF de tu comprobante de pago o anticipo.');
       return;
     }
@@ -1539,25 +1561,30 @@ export default function ClientPortal({
         }
       }
 
-      // 3. Subir comprobante a Storage
+      // 3. Generar folio y subir comprobante a Storage (solo si NO es pago directo en línea con Clip)
       const folio = generateSecureFolio('TT');
-      const safeFileName = `${folio}_${Date.now()}_${receiptFile.name.replace(
-        /[^a-zA-Z0-9._-]/g,
-        '_'
-      )}`;
-      const storagePath = `reservas/${safeFileName}`;
+      let receiptUrl = '';
+      if (!isClipOnlineFlow && receiptFile) {
+        const safeFileName = `${folio}_${Date.now()}_${receiptFile.name.replace(
+          /[^a-zA-Z0-9._-]/g,
+          '_'
+        )}`;
+        const storagePath = `reservas/${safeFileName}`;
 
-      const { error: uploadError } = await supabase.storage
-        .from(BRAND_INFO.bucketName)
-        .upload(storagePath, receiptFile, { upsert: false });
-      if (uploadError) throw uploadError;
+        const { error: uploadError } = await supabase.storage
+          .from(BRAND_INFO.bucketName)
+          .upload(storagePath, receiptFile, { upsert: false });
+        if (uploadError) throw uploadError;
 
-      const { data: publicUrlData } = supabase.storage
-        .from(BRAND_INFO.bucketName)
-        .getPublicUrl(storagePath);
+        const { data: publicUrlData } = supabase.storage
+          .from(BRAND_INFO.bucketName)
+          .getPublicUrl(storagePath);
 
-      const receiptUrl = publicUrlData?.publicUrl || '';
-      const reportedAmountNum = Math.max(0, Number(reportedDeposit) || 0);
+        receiptUrl = publicUrlData?.publicUrl || '';
+      }
+      const reportedAmountNum = isClipOnlineFlow
+        ? payAmountNum
+        : Math.max(0, Number(reportedDeposit) || 0);
 
       const formattedPaidAttendeeNames = attendeeNames.map((n, idx) => {
         const cleanName = String(n || '').trim();
@@ -1634,9 +1661,9 @@ export default function ClientPortal({
         child_unit_price: pricing.childUnitPrice,
         total_amount: pricing.totalAmount,
         total_paid: 0,
-        receipt_url: receiptUrl,
+        receipt_url: receiptUrl || null,
         signature_url: signatureDataUrl || null,
-        status: 'pendiente_confirmacion',
+        status: isClipOnlineFlow ? 'pendiente_pago_tarjeta' : 'pendiente_confirmacion',
         package_selections: packageSelectionsPayload,
         room_arrangement: roomSummaryInfo.roomArrangementPayload,
         room_summary: roomSummaryInfo.roomSummaryText,
@@ -1657,6 +1684,38 @@ export default function ClientPortal({
           return;
         }
         throw insertError;
+      }
+
+      if (isClipOnlineFlow) {
+        const clipResp = await fetch('/api/clip-create', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            reservationId: createdRes.id,
+            folio,
+            amount: reportedAmountNum,
+            paymentType: 'anticipo',
+            offers3Msi: pricing.offers3Msi,
+          }),
+        });
+        const clipJson = await clipResp.json().catch(() => ({}));
+        if (!clipResp.ok || !clipJson?.payment_request_url) {
+          // Limpiar la reservación recién creada si falló la generación del enlace en Clip
+          try {
+            await supabase.from('reservations').delete().eq('id', createdRes.id);
+          } catch {
+            // ignore cleanup error
+          }
+          throw new Error(
+            clipJson?.error ||
+              'No se pudo conectar con Clip para generar tu pago con tarjeta. Intenta de nuevo en unos momentos.'
+          );
+        }
+
+        clearBookingDraftStorage();
+        setRestoredNotice(false);
+        window.location.href = clipJson.payment_request_url;
+        return;
       }
 
       await supabase.from('reservation_payments').insert([
@@ -1858,6 +1917,7 @@ export default function ClientPortal({
     setPromoAppliedAtPaymentStep(false);
     setContractAccepted(false);
     setReceiptFile(null);
+    setCardManualMode(false);
     clearSignature();
     setStepError('');
     if (navHistory) {
@@ -4154,48 +4214,124 @@ export default function ClientPortal({
             </div>
           )}
 
-          {/* Si eligió Tarjeta: botón directo a WhatsApp para solicitar link de pago */}
-          {paymentMethod === 'card' ? (
+          {/* Si eligió Tarjeta: Pago directo en línea con Clip (solo tarjeta, máx. 3 MSI) */}
+          {paymentMethod === 'card' && !cardManualMode ? (
             <div className="space-y-4 rounded-3xl border-2 border-blue-200 bg-gradient-to-br from-blue-50 via-white to-indigo-50 p-5 shadow-sm sm:p-6">
               <div>
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="inline-block rounded-full bg-blue-600 px-2.5 py-0.5 text-[10px] font-extrabold text-white">
-                    Pago con Tarjeta{pricing.offers3Msi ? ' · Hasta 3 MSI' : ''}
+                    💳 Pago seguro en línea · Clip
                   </span>
+                  {pricing.offers3Msi ? (
+                    <span className="inline-block rounded-full bg-indigo-100 px-2.5 py-0.5 text-[10px] font-extrabold text-indigo-800">
+                      Hasta 3 MSI (desde $300 MXN)
+                    </span>
+                  ) : (
+                    <span className="inline-block rounded-full bg-slate-200 px-2.5 py-0.5 text-[10px] font-extrabold text-slate-700">
+                      1 exhibición (sin MSI)
+                    </span>
+                  )}
                 </div>
-                <h3 className="mt-1.5 text-base font-black text-slate-900">
-                  Solicita tu enlace de pago con tarjeta
+                <h3 className="mt-2 text-base font-black text-slate-900">
+                  Elige cuánto deseas pagar ahora con tu tarjeta
                 </h3>
                 <p className="mt-1 text-xs leading-relaxed text-slate-600">
-                  Toca el botón de abajo para pedir por WhatsApp tu link seguro de pago con tarjeta. Puedes pagar tu anticipo mínimo (
-                  <strong>{formatMXN(pricing.minDepositTotal)}</strong>) o el total (
+                  Aceptamos tarjetas de <strong>débito y crédito (Visa, Mastercard y Amex)</strong>. Puedes apartar con el anticipo mínimo (
+                  <strong>{formatMXN(pricing.minDepositTotal)}</strong>) o liquidar el total (
                   <strong>{formatMXN(pricing.totalAmount)}</strong>); el total de tu reservación se mantiene en tarifa con tarjeta.
                 </p>
               </div>
 
-              <a
-                href={buildWhatsAppConfirmationUrl({
-                  phone: BRAND_INFO.phone || '2381280864',
-                  message: [
-                    `Hola ${BRAND_INFO.agencyName}, solicito mi link de pago con tarjeta${pricing.offers3Msi ? ' (3 MSI)' : ''} para reservar:`,
-                    `• Titular: ${holderName || 'Cliente'}`,
-                    `• Viaje: ${selectedTour.title}${activeDateObj?.departure_date ? ` (${formatDateES(activeDateObj.departure_date)})` : ''}`,
-                    `• Lugares: ${totalPaidSeats} asiento(s)`,
-                    `• Total tarifa tarjeta: ${formatMXN(pricing.totalAmount)}`,
-                    `• Anticipo mínimo: ${formatMXN(pricing.minDepositTotal)}`,
-                    `• Monto que deseo pagar ahora: ${formatMXN(reportedDeposit || pricing.minDepositTotal || pricing.totalAmount)}`,
-                  ].join('\n'),
-                })}
-                target="_blank"
-                rel="noreferrer"
-                className="flex w-full items-center justify-center gap-2 rounded-2xl bg-emerald-600 px-5 py-3.5 text-center text-sm font-extrabold text-white shadow-sm transition hover:bg-emerald-700"
-              >
-                <span>💳 Solicitar link de pago con tarjeta por WhatsApp →</span>
-              </a>
-
-              <div className="rounded-2xl border border-blue-200 bg-white/90 px-4 py-3 text-xs text-slate-700">
-                <strong>Siguiente paso:</strong> Una vez que realices tu pago en el enlace, regresa a esta pantalla para adjuntar tu comprobante y escribir la cantidad que abonaste aquí abajo.
+              <div className="rounded-2xl border border-blue-200 bg-white p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="block text-xs font-extrabold text-slate-700">
+                    Monto a pagar ahora con tarjeta ($) *
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {pricing.minDepositTotal > 0 && pricing.minDepositTotal < pricing.totalAmount && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReportedDeposit(String(pricing.minDepositTotal));
+                          setStepError('');
+                        }}
+                        className="rounded-lg bg-amber-100 px-2.5 py-1 text-[11px] font-extrabold text-amber-900 hover:bg-amber-200"
+                        style={{ cursor: 'pointer' }}
+                      >
+                        Anticipo ({formatMXN(pricing.minDepositTotal)})
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReportedDeposit(String(pricing.totalAmount));
+                        setStepError('');
+                      }}
+                      className="rounded-lg bg-emerald-100 px-2.5 py-1 text-[11px] font-extrabold text-emerald-900 hover:bg-emerald-200"
+                      style={{ cursor: 'pointer' }}
+                    >
+                      Total 100% ({formatMXN(pricing.totalAmount)})
+                    </button>
+                  </div>
+                </div>
+                <input
+                  type="number"
+                  step="0.01"
+                  min={pricing.minDepositTotal > 0 ? Math.min(pricing.minDepositTotal, pricing.totalAmount) : 1}
+                  max={pricing.totalAmount > 0 ? pricing.totalAmount : undefined}
+                  required
+                  value={reportedDeposit}
+                  onChange={(e) => {
+                    setReportedDeposit(e.target.value);
+                    setStepError('');
+                  }}
+                  className="w-full rounded-xl border border-slate-300 px-4 py-3 text-lg font-black text-slate-900"
+                />
+                {pricing.offers3Msi && (
+                  <p className="text-[11px] font-semibold text-indigo-800">
+                    {(Number(reportedDeposit) || 0) >= 300
+                      ? '✓ Este monto es elegible para pagar de contado o diferir hasta a 3 Meses Sin Intereses (según banco participante).'
+                      : 'Para diferir a 3 Meses Sin Intereses en Clip el monto mínimo del cargo es de $300.00 MXN.'}
+                  </p>
+                )}
               </div>
+
+              <div className="rounded-2xl border border-blue-200 bg-white/90 px-4 py-3 text-xs text-slate-700 space-y-1">
+                <p>
+                  <strong>✓ Confirmación automática:</strong> Al tocar el botón de abajo te llevaremos a la pantalla segura de <strong>Clip</strong>. Cuando completes tu pago regresarás automáticamente a tu reservación con tu saldo acreditado y tu Pase de Abordar listo.
+                </p>
+              </div>
+
+              <div className="pt-1 text-center">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCardManualMode(true);
+                    setStepError('');
+                  }}
+                  className="text-[11px] font-bold text-slate-500 underline hover:text-slate-800"
+                  style={{ cursor: 'pointer' }}
+                >
+                  ¿Ya pagaste con tarjeta en terminal o por link de WhatsApp? Subir comprobante manualmente
+                </button>
+              </div>
+            </div>
+          ) : paymentMethod === 'card' && cardManualMode ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-blue-200 bg-blue-50 px-4 py-3 text-xs text-blue-950">
+              <span>
+                <strong>Comprobante manual con tarjeta:</strong> adjunta abajo la foto o captura de tu pago ya realizado.
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setCardManualMode(false);
+                  setStepError('');
+                }}
+                className="rounded-lg bg-blue-600 px-3 py-1.5 text-[11px] font-extrabold text-white hover:bg-blue-700"
+                style={{ cursor: 'pointer' }}
+              >
+                ← Volver a pagar en línea con Clip
+              </button>
             </div>
           ) : activeBankAccount && (
             <div className="space-y-3 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
@@ -4256,63 +4392,65 @@ export default function ClientPortal({
             </div>
           )}
 
-          {/* Carga de comprobante y monto */}
-          <div className="space-y-4 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
-            <h3 className="text-base font-black text-slate-900">
-              Adjunta tu comprobante de pago *
-            </h3>
+          {/* Carga de comprobante y monto (visible en Efectivo/Transferencia o si eligió modo manual de tarjeta) */}
+          {(paymentMethod !== 'card' || cardManualMode) && (
+            <div className="space-y-4 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+              <h3 className="text-base font-black text-slate-900">
+                Adjunta tu comprobante de pago *
+              </h3>
 
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div>
-                <label className="block text-xs font-extrabold text-slate-700">
-                  Foto, captura o PDF del comprobante *
-                </label>
-                <input
-                  type="file"
-                  required
-                  accept="image/*,application/pdf"
-                  onChange={(e) => {
-                    setReceiptFile(e.target.files?.[0] || null);
-                    setStepError('');
-                  }}
-                  className="mt-1.5 w-full rounded-xl border border-dashed border-slate-300 bg-slate-50 p-3 text-xs"
-                />
-              </div>
-              <div>
-                <div className="flex flex-wrap items-center justify-between gap-1">
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div>
                   <label className="block text-xs font-extrabold text-slate-700">
-                    Monto del comprobante ($)
+                    Foto, captura o PDF del comprobante *
                   </label>
-                  <div className="flex gap-1">
-                    {pricing.minDepositTotal > 0 && pricing.minDepositTotal < pricing.totalAmount && (
+                  <input
+                    type="file"
+                    required
+                    accept="image/*,application/pdf"
+                    onChange={(e) => {
+                      setReceiptFile(e.target.files?.[0] || null);
+                      setStepError('');
+                    }}
+                    className="mt-1.5 w-full rounded-xl border border-dashed border-slate-300 bg-slate-50 p-3 text-xs"
+                  />
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center justify-between gap-1">
+                    <label className="block text-xs font-extrabold text-slate-700">
+                      Monto del comprobante ($)
+                    </label>
+                    <div className="flex gap-1">
+                      {pricing.minDepositTotal > 0 && pricing.minDepositTotal < pricing.totalAmount && (
+                        <button
+                          type="button"
+                          onClick={() => setReportedDeposit(String(pricing.minDepositTotal))}
+                          className="rounded-md bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900"
+                        >
+                          Anticipo
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={() => setReportedDeposit(String(pricing.minDepositTotal))}
-                        className="rounded-md bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900"
+                        onClick={() => setReportedDeposit(String(pricing.totalAmount))}
+                        className="rounded-md bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-900"
                       >
-                        Anticipo
+                        Total 100%
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => setReportedDeposit(String(pricing.totalAmount))}
-                      className="rounded-md bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-900"
-                    >
-                      Total 100%
-                    </button>
+                    </div>
                   </div>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min={0}
+                    value={reportedDeposit}
+                    onChange={(e) => setReportedDeposit(e.target.value)}
+                    className="mt-1.5 w-full rounded-xl border border-slate-300 px-4 py-3 text-base font-black text-slate-900"
+                  />
                 </div>
-                <input
-                  type="number"
-                  step="0.01"
-                  min={0}
-                  value={reportedDeposit}
-                  onChange={(e) => setReportedDeposit(e.target.value)}
-                  className="mt-1.5 w-full rounded-xl border border-slate-300 px-4 py-3 text-base font-black text-slate-900"
-                />
               </div>
             </div>
-          </div>
+          )}
         </form>
       )}
 
@@ -4391,11 +4529,19 @@ export default function ClientPortal({
                   type="submit"
                   form="tt-final-booking-form"
                   disabled={submitting}
-                  className="w-full rounded-2xl bg-emerald-600 px-7 py-3.5 text-sm font-extrabold text-white shadow-sm transition hover:bg-emerald-700 disabled:opacity-60"
+                  className={`w-full rounded-2xl px-7 py-3.5 text-sm font-extrabold text-white shadow-sm transition disabled:opacity-60 ${
+                    paymentMethod === 'card' && !cardManualMode
+                      ? 'bg-blue-600 hover:bg-blue-700'
+                      : 'bg-emerald-600 hover:bg-emerald-700'
+                  }`}
                   style={{ cursor: 'pointer' }}
                 >
                   {submitting
-                    ? 'Registrando y generando boleto...'
+                    ? paymentMethod === 'card' && !cardManualMode
+                      ? 'Conectando con pago seguro Clip...'
+                      : 'Registrando y generando boleto...'
+                    : paymentMethod === 'card' && !cardManualMode
+                    ? `💳 Pagar ${formatMXN(Number(reportedDeposit) || pricing.minDepositTotal || pricing.totalAmount)} con tarjeta (Clip) →`
                     : 'Confirmar reservación y generar boleto ✓'}
                 </button>
               )}

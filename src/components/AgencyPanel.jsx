@@ -62,6 +62,17 @@ function isPdfUrl(url) {
   return String(url || '').toLowerCase().split('?')[0].endsWith('.pdf');
 }
 
+function parseClipReceipt(url) {
+  const str = String(url || '').trim();
+  if (!str.startsWith('clip:')) return null;
+  const [paymentRequestId, receiptNo = ''] = str.slice(5).split('|');
+  if (!paymentRequestId) return null;
+  return {
+    paymentRequestId: paymentRequestId.trim(),
+    receiptNo: receiptNo.trim(),
+  };
+}
+
 function formatExcelNumber(value) {
   const num = Number(value) || 0;
   return Number.isInteger(num) ? String(num) : num.toFixed(2);
@@ -425,6 +436,7 @@ export default function AgencyPanel({
   const [errorMsg, setErrorMsg] = useState('');
   const [busy, setBusy] = useState(false);
   const [downloadingContractId, setDownloadingContractId] = useState(null);
+  const [verifyingClipPayId, setVerifyingClipPayId] = useState(null);
 
   // Preferencia de envío por WhatsApp: 'web' (una sola pestaña fija) | 'desktop' (App de Windows)
   const [waMode, setWaMode] = useState(() => {
@@ -1155,6 +1167,7 @@ export default function AgencyPanel({
         !Boolean(res.reviewed_by_agency) &&
         (!rawStatus ||
           rawStatus === 'pendiente_confirmacion' ||
+          rawStatus === 'pendiente_pago_tarjeta' ||
           rawStatus === 'reservada' ||
           rawStatus === 'nueva' ||
           rawStatus === 'pendiente');
@@ -1487,6 +1500,42 @@ export default function AgencyPanel({
       setErrorMsg(err?.message || 'No se pudo actualizar la reservación.');
     } finally {
       setBusy(false);
+    }
+  };
+
+  // Verificar un pago en línea de Clip directamente contra la API de Clip
+  const handleVerifyClipPayment = async (pay, res) => {
+    const clipInfo = parseClipReceipt(pay?.receipt_url);
+    if (!clipInfo?.paymentRequestId) return;
+    clearMessages();
+    setVerifyingClipPayId(pay.id);
+    try {
+      const resp = await fetch('/api/clip-verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paymentRequestId: clipInfo.paymentRequestId }),
+      });
+      const json = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(json?.error || 'No se pudo consultar Clip.');
+      }
+      const r0 = Array.isArray(json.results) ? json.results[0] : null;
+      await onRefreshAll?.();
+      if (r0?.confirmed) {
+        setFeedback(
+          `Pago Clip confirmado por ${formatMXN(r0.amount || pay.reported_amount || 0)}${
+            r0.receiptNo ? ` (Recibo #${r0.receiptNo})` : ''
+          } para ${res?.folio || ''}.`
+        );
+      } else if (r0?.rejected) {
+        setFeedback(`El enlace Clip de ${res?.folio || ''} expiró o fue cancelado (marcado como rechazado).`);
+      } else {
+        setFeedback(`Estado actual en Clip: ${r0?.clipStatus || 'pendiente de pago'}.`);
+      }
+    } catch (err) {
+      setErrorMsg(err?.message || 'Error al verificar el pago en Clip.');
+    } finally {
+      setVerifyingClipPayId(null);
     }
   };
 
@@ -3213,20 +3262,42 @@ export default function AgencyPanel({
 
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
-                        {pay.receipt_url && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              openPreviewModal({
-                                url: pay.receipt_url,
-                                title: `Comprobante (${pay.payment_type || 'abono'}) · ${res.folio}`,
-                              });
-                            }}
-                            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                          >
-                            Ver comprobante
-                          </button>
-                        )}
+                        {pay.receipt_url && (() => {
+                          const clipInfo = parseClipReceipt(pay.receipt_url);
+                          if (clipInfo) {
+                            return (
+                              <>
+                                <span className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-bold text-blue-900">
+                                  💳 Clip en línea{clipInfo.receiptNo ? ` · #${clipInfo.receiptNo}` : ''}
+                                </span>
+                                {pending && (
+                                  <button
+                                    type="button"
+                                    disabled={busy || verifyingClipPayId === pay.id}
+                                    onClick={() => handleVerifyClipPayment(pay, res)}
+                                    className="rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-1 text-xs font-bold text-indigo-800 hover:bg-indigo-100 disabled:opacity-50"
+                                  >
+                                    {verifyingClipPayId === pay.id ? 'Verificando...' : '🔄 Verificar en Clip'}
+                                  </button>
+                                )}
+                              </>
+                            );
+                          }
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                openPreviewModal({
+                                  url: pay.receipt_url,
+                                  title: `Comprobante (${pay.payment_type || 'abono'}) · ${res.folio}`,
+                                });
+                              }}
+                              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                            >
+                              Ver comprobante
+                            </button>
+                          );
+                        })()}
                         {confirmed && hasContact && (
                           <button
                             type="button"
@@ -6726,20 +6797,30 @@ export default function AgencyPanel({
                       )}
                     </span>
                     <div className="flex items-center gap-2">
-                      {pay.receipt_url && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            openPreviewModal({
-                              url: pay.receipt_url,
-                              title: `Comprobante (${pay.payment_type || 'abono'}) · ${excelDetailRes.folio}`,
-                            });
-                          }}
-                          className="rounded-lg border border-slate-300 px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
-                        >
-                          Ver comprobante
-                        </button>
-                      )}
+                      {pay.receipt_url && (() => {
+                        const clipInfo = parseClipReceipt(pay.receipt_url);
+                        if (clipInfo) {
+                          return (
+                            <span className="rounded-lg border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-bold text-blue-800">
+                              💳 Clip{clipInfo.receiptNo ? ` #${clipInfo.receiptNo}` : ''}
+                            </span>
+                          );
+                        }
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              openPreviewModal({
+                                url: pay.receipt_url,
+                                title: `Comprobante (${pay.payment_type || 'abono'}) · ${excelDetailRes.folio}`,
+                              });
+                            }}
+                            className="rounded-lg border border-slate-300 px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                          >
+                            Ver comprobante
+                          </button>
+                        );
+                      })()}
                       <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
                         {isPaymentConfirmed(pay)
                           ? 'Confirmado'

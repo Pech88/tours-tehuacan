@@ -200,6 +200,40 @@ function isValidEmailBasic(emailStr) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(clean);
 }
 
+function parseClipReceipt(rawUrl) {
+  const str = String(rawUrl || '').trim();
+  if (!str.startsWith('clip:')) return null;
+  const [paymentRequestId, receiptNo = ''] = str.slice(5).split('|');
+  if (!paymentRequestId) return null;
+  return {
+    paymentRequestId: paymentRequestId.trim(),
+    receiptNo: receiptNo.trim(),
+  };
+}
+
+function readClipReturnParam() {
+  if (typeof window === 'undefined') return '';
+  try {
+    const params = new URLSearchParams(window.location.search);
+    return String(params.get('clip_return') || '').trim().toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function stripClipReturnParamFromUrl() {
+  if (typeof window === 'undefined' || !window.history?.replaceState) return;
+  try {
+    const url = new URL(window.location.href);
+    if (url.searchParams.has('clip_return')) {
+      url.searchParams.delete('clip_return');
+      window.history.replaceState(window.history.state || null, '', url.pathname + url.search);
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export default function CheckReservation({
   initialQuery = '',
   initialMode = 'consult', // 'consult' | 'abono'
@@ -285,6 +319,11 @@ export default function CheckReservation({
   const [abonoConfirmModalOpen, setAbonoConfirmModalOpen] = useState(false);
   const [abonoError, setAbonoError] = useState('');
   const [copiedField, setCopiedField] = useState('');
+  const clipReturnHintRef = useRef(readClipReturnParam());
+  const [verifyingClip, setVerifyingClip] = useState(false);
+  const [clipBanner, setClipBanner] = useState(null);
+  const [creatingClipAbono, setCreatingClipAbono] = useState(false);
+  const [abonoManualFallback, setAbonoManualFallback] = useState(false);
 
   // Documentos generados en vivo (Pase de abordar, Historia 9:16 y Contrato PDF)
   const [boardingPassUrl, setBoardingPassUrl] = useState('');
@@ -415,7 +454,7 @@ export default function CheckReservation({
   const loadPaymentsForReservation = async (reservationId) => {
     if (!reservationId) {
       setPayments([]);
-      return;
+      return [];
     }
     const { data, error } = await supabase
       .from('reservation_payments')
@@ -424,7 +463,86 @@ export default function CheckReservation({
       .order('created_at', { ascending: false });
 
     if (!error) {
-      setPayments(data || []);
+      const list = data || [];
+      setPayments(list);
+      return list;
+    }
+    return [];
+  };
+
+  const handleVerifyClipPayments = async (resObj, returnHint = '') => {
+    const target = resObj || selectedReservation;
+    if (!target?.id) return;
+    setVerifyingClip(true);
+    try {
+      const resp = await fetch('/api/clip-verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          reservationId: target.id,
+          folio: target.folio,
+        }),
+      });
+      const json = await resp.json().catch(() => ({}));
+      if (resp.ok && json?.ok) {
+        const confirmedItems = (Array.isArray(json.results) ? json.results : []).filter(
+          (r) => r?.confirmed
+        );
+        if (confirmedItems.length > 0) {
+          const { data: freshRes } = await supabase
+            .from('reservations')
+            .select('*')
+            .eq('id', target.id)
+            .single();
+          if (freshRes) {
+            setSelectedReservation(freshRes);
+          }
+          await loadPaymentsForReservation(target.id);
+          if (onDataUpdated) await onDataUpdated();
+
+          const totalNewAmt = confirmedItems.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+          const recNo = confirmedItems[0]?.receiptNo || '';
+          setClipBanner({
+            type: 'success',
+            title: `✓ ¡Pago con tarjeta confirmado (${formatMXN(totalNewAmt)})!`,
+            text: recNo
+              ? `Tu pago en Clip (Recibo #${recNo}) quedó aplicado automáticamente a tu saldo y tu Pase de Abordar ya está actualizado.`
+              : 'Tu pago en Clip quedó aplicado automáticamente a tu saldo y tu Pase de Abordar ya está actualizado.',
+          });
+          return;
+        }
+
+        if (returnHint === 'error') {
+          setClipBanner({
+            type: 'error',
+            title: 'Pago con tarjeta no completado',
+            text: 'El cargo no se completó o fue cancelado en Clip. No se realizó ningún cobro y puedes intentarlo de nuevo cuando gustes.',
+          });
+        } else if (returnHint === 'success' || returnHint === 'pending') {
+          setClipBanner({
+            type: 'pending',
+            title: 'Pago en validación con Clip',
+            text: 'Estamos esperando la confirmación final de Clip. Si ya terminaste tu pago, toca "Verificar pago ahora" en unos segundos.',
+          });
+        } else if (!returnHint && (json.checkedCount || 0) > 0) {
+          await loadPaymentsForReservation(target.id);
+          setClipBanner({
+            type: 'pending',
+            title: 'Pago con tarjeta aún pendiente',
+            text: 'Clip todavía no reporta este cobro como completado. Si aún no pagas, puedes generar un nuevo pago en "Registrar un abono".',
+          });
+        }
+      }
+    } catch {
+      if (returnHint) {
+        setClipBanner({
+          type: 'pending',
+          title: 'Verificación en proceso',
+          text: 'Si ya completaste tu pago en Clip, toca "Verificar pago ahora" en unos segundos para actualizar tu saldo.',
+        });
+      }
+    } finally {
+      setVerifyingClip(false);
     }
   };
 
@@ -525,8 +643,21 @@ export default function CheckReservation({
     setAbonoAmount(sameDraft ? String(existingDraft.abonoAmount || '') : '');
     setAbonoFile(null);
     setStoryShareUrl('');
+    setClipBanner(null);
+    setAbonoManualFallback(false);
     setStep(2);
-    await loadPaymentsForReservation(res.id);
+    const loadedPays = await loadPaymentsForReservation(res.id);
+    const pendingHint = clipReturnHintRef.current;
+    if (pendingHint) {
+      clipReturnHintRef.current = '';
+      stripClipReturnParamFromUrl();
+    }
+    const hasPendingClip = (loadedPays || []).some(
+      (p) => p?.status === 'pending' && String(p?.receipt_url || '').startsWith('clip:')
+    );
+    if (pendingHint || hasPendingClip) {
+      handleVerifyClipPayments(res, pendingHint);
+    }
     if (!preserveDraftIfSame) {
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
@@ -1642,6 +1773,50 @@ export default function CheckReservation({
     }
   };
 
+  const handlePayAbonoWithClip = async () => {
+    if (!selectedReservation) return;
+    setAbonoError('');
+    setAbonoSuccess(null);
+
+    const amountNum = Math.round((Number(abonoAmount) || 0) * 100) / 100;
+    if (!amountNum || amountNum < 1) {
+      setAbonoError('Ingresa el monto a pagar con tarjeta (mínimo $1.00 MXN).');
+      return;
+    }
+    if (remainingAmount > 0 && amountNum > remainingAmount + 0.01) {
+      setAbonoError(
+        `El monto no puede superar tu saldo pendiente (${formatMXN(remainingAmount)}).`
+      );
+      return;
+    }
+
+    setCreatingClipAbono(true);
+    try {
+      const resp = await fetch('/api/clip-create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          reservationId: selectedReservation.id,
+          folio: selectedReservation.folio,
+          amount: amountNum,
+          paymentType: effectivePaid > 0 ? 'abono' : 'anticipo',
+          offers3Msi: linkedTour ? tourOffers3MSI(linkedTour) : true,
+        }),
+      });
+      const json = await resp.json().catch(() => ({}));
+      if (!resp.ok || !json?.payment_request_url) {
+        throw new Error(
+          json?.error || 'No se pudo generar el pago en línea con Clip. Intenta nuevamente.'
+        );
+      }
+      window.location.href = json.payment_request_url;
+    } catch (err) {
+      setAbonoError(err?.message || 'Error al iniciar el pago con tarjeta en Clip.');
+    } finally {
+      setCreatingClipAbono(false);
+    }
+  };
+
   const handleUploadAbono = async (e) => {
     e.preventDefault();
     if (!selectedReservation) return;
@@ -1863,6 +2038,62 @@ export default function CheckReservation({
 
   return (
     <div className="tt-step-enter mx-auto max-w-4xl space-y-6">
+      {/* Banner de resultado / verificación automática de pago en línea con Clip */}
+      {(verifyingClip || clipBanner) && (
+        <div
+          className={`tt-step-enter flex flex-wrap items-center justify-between gap-3 rounded-3xl border-2 p-4 shadow-sm text-xs ${
+            verifyingClip
+              ? 'border-blue-200 bg-blue-50 text-blue-950'
+              : clipBanner?.type === 'success'
+              ? 'border-emerald-400 bg-emerald-50 text-emerald-950'
+              : clipBanner?.type === 'error'
+              ? 'border-rose-300 bg-rose-50 text-rose-950'
+              : 'border-amber-300 bg-amber-50 text-amber-950'
+          }`}
+        >
+          <div className="space-y-0.5">
+            <p className="text-sm font-black">
+              {verifyingClip ? 'Verificando tu pago con tarjeta en Clip...' : clipBanner?.title}
+            </p>
+            {!verifyingClip && clipBanner?.text && <p>{clipBanner.text}</p>}
+          </div>
+          {!verifyingClip && (
+            <div className="flex flex-wrap items-center gap-2">
+              {clipBanner?.type !== 'success' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => handleVerifyClipPayments(selectedReservation)}
+                    className="rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-slate-800"
+                    style={{ cursor: 'pointer' }}
+                  >
+                    🔄 Verificar pago ahora
+                  </button>
+                  {remainingAmount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => switchCheckSubView('abono')}
+                      className="rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-blue-700"
+                      style={{ cursor: 'pointer' }}
+                    >
+                      💳 Reintentar pago con tarjeta
+                    </button>
+                  )}
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => setClipBanner(null)}
+                className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                style={{ cursor: 'pointer' }}
+              >
+                Cerrar
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Encabezado de la reservación encontrada (compacto al registrar abono, completo al consultar) */}
       <div className="overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm">
         <div
@@ -2309,31 +2540,108 @@ export default function CheckReservation({
               </div>
             )}
 
-            {/* Si la reservación es con tarjeta, mostrar botón directo para solicitar link de pago */}
-            {getReservationPaymentMethod(selectedReservation) === 'card' && (
-              <div className="space-y-2.5 rounded-2xl border-2 border-indigo-200 bg-indigo-50/70 p-4 text-xs text-indigo-950">
-                <p className="font-extrabold text-indigo-950">
-                  💳 Tu reservación está registrada en modalidad Tarjeta
-                </p>
-                <p className="text-indigo-900">
-                  Si vas a abonar con tarjeta de crédito o débito, solicita tu enlace de pago por WhatsApp y después sube la captura de tu comprobante aquí abajo.
-                </p>
-                <a
-                  href={buildWhatsAppConfirmationUrl({
-                    phone: BRAND_INFO.phone || '2381280864',
-                    message: `Hola ${BRAND_INFO.agencyName}, solicito mi link de pago con tarjeta para abonar a mi reservación ${selectedReservation.folio} (${selectedReservation.tour_title}${departureDateVal ? ` · ${formatDateES(departureDateVal)}` : ''}). Titular: ${selectedReservation.holder_name}. Saldo restante: ${formatMXN(remainingAmount)}.`,
-                  })}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-extrabold text-white shadow-sm hover:bg-indigo-700"
-                >
-                  Solicitar link de pago con tarjeta por WhatsApp →
-                </a>
-              </div>
-            )}
+            {/* Si la reservación es con tarjeta y tiene saldo: pago en línea directo con Clip (máx. 3 MSI) */}
+            {getReservationPaymentMethod(selectedReservation) === 'card' && remainingAmount > 0 && (() => {
+              const abonoOffers3Msi = linkedTour ? tourOffers3MSI(linkedTour) : true;
+              const numAbono = Number(abonoAmount) || 0;
+              return (
+                <div className="space-y-3 rounded-2xl border-2 border-blue-200 bg-gradient-to-br from-blue-50 via-white to-indigo-50 p-4 text-xs text-slate-800">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="rounded-full bg-blue-600 px-2.5 py-0.5 text-[10px] font-extrabold text-white">
+                      💳 Pago en línea con Clip
+                    </span>
+                    {abonoOffers3Msi && (
+                      <span className="rounded-full bg-indigo-100 px-2.5 py-0.5 text-[10px] font-extrabold text-indigo-800">
+                        Hasta 3 MSI (desde $300 MXN)
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-sm font-black text-slate-900">
+                    Paga tu abono con tarjeta de débito o crédito
+                  </p>
+                  <p className="text-slate-600">
+                    Ingresa el monto que deseas abonar; te llevaremos a la página segura de Clip y al completar el pago tu saldo se actualizará automáticamente sin subir capturas.
+                  </p>
 
-            {/* Cuenta bancaria activa con copiado a prueba de fallos */}
-            {activeBankAccount && (
+                  <div className="space-y-2 rounded-xl border border-blue-200 bg-white p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="text-xs font-bold text-slate-700">
+                        Monto a pagar con tarjeta ($) *
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAbonoAmount(String(remainingAmount));
+                          setAbonoError('');
+                        }}
+                        className="rounded-lg bg-blue-50 px-2.5 py-1 text-[11px] font-bold text-blue-700 hover:bg-blue-100"
+                        style={{ cursor: 'pointer' }}
+                      >
+                        Liquidar restante ({formatMXN(remainingAmount)})
+                      </button>
+                    </div>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="1"
+                      max={remainingAmount}
+                      value={abonoAmount}
+                      onChange={(e) => {
+                        setAbonoAmount(e.target.value);
+                        setAbonoError('');
+                      }}
+                      placeholder={`Ej. ${Math.min(500, remainingAmount)}`}
+                      className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-base font-black text-slate-900"
+                    />
+                    {abonoOffers3Msi && numAbono > 0 && (
+                      <p className="text-[11px] font-semibold text-indigo-800">
+                        {numAbono >= 300
+                          ? '✓ Elegible para 1 exhibición o hasta 3 Meses Sin Intereses (según banco).'
+                          : 'Para diferir a 3 MSI en Clip el monto mínimo es de $300.00 MXN.'}
+                      </p>
+                    )}
+                  </div>
+
+                  {abonoError && !abonoManualFallback && (
+                    <p className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-bold text-rose-700">
+                      {abonoError}
+                    </p>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={creatingClipAbono}
+                    onClick={handlePayAbonoWithClip}
+                    className="w-full rounded-2xl bg-blue-600 py-3.5 text-sm font-extrabold text-white shadow-sm transition hover:bg-blue-700 disabled:opacity-60"
+                    style={{ cursor: 'pointer' }}
+                  >
+                    {creatingClipAbono
+                      ? 'Conectando con Clip...'
+                      : numAbono > 0
+                      ? `💳 Pagar ${formatMXN(numAbono)} con tarjeta (Clip) →`
+                      : '💳 Pagar abono con tarjeta (Clip) →'}
+                  </button>
+
+                  <div className="pt-1 text-center">
+                    <button
+                      type="button"
+                      onClick={() => setAbonoManualFallback((prev) => !prev)}
+                      className="text-[11px] font-bold text-slate-500 underline hover:text-slate-800"
+                      style={{ cursor: 'pointer' }}
+                    >
+                      {abonoManualFallback
+                        ? 'Ocultar opción de transferencia / comprobante manual'
+                        : '¿Prefieres pagar por transferencia Banorte o subir un comprobante manual?'}
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* Cuenta bancaria activa y carga manual (siempre visible en efectivo; desplegable en tarjeta) */}
+            {(getReservationPaymentMethod(selectedReservation) !== 'card' ||
+              remainingAmount <= 0 ||
+              abonoManualFallback) && activeBankAccount && (
               <div className="space-y-2.5 rounded-2xl border border-slate-200 bg-slate-50 p-4 text-xs">
                 <p className="font-extrabold text-slate-900">
                   Cuenta activa para transferencia o depósito ({activeBankAccount.bank})
@@ -2384,6 +2692,9 @@ export default function CheckReservation({
               </div>
             )}
 
+            {(getReservationPaymentMethod(selectedReservation) !== 'card' ||
+              remainingAmount <= 0 ||
+              abonoManualFallback) && (
             <form onSubmit={handleUploadAbono} className="space-y-4">
               <div>
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2441,6 +2752,7 @@ export default function CheckReservation({
                 {uploadingAbono ? 'Subiendo comprobante...' : 'Enviar comprobante de abono'}
               </button>
             </form>
+            )}
           </div>
 
           {/* Historial de comprobantes */}
@@ -2454,38 +2766,61 @@ export default function CheckReservation({
               </p>
             ) : (
               <div className="space-y-2.5">
-                {payments.map((p) => (
-                  <div
-                    key={p.id}
-                    className="flex items-center justify-between gap-2 rounded-2xl border border-slate-100 bg-slate-50 px-3.5 py-3 text-xs"
-                  >
-                    <div>
-                      <p className="font-extrabold text-slate-900">
-                        {formatMXN(
-                          p.status === 'confirmed' ? p.confirmed_amount : p.reported_amount
-                        )}
-                      </p>
-                      <p className="text-[11px] text-slate-500">
-                        {p.payment_type === 'anticipo' ? 'Anticipo inicial' : 'Abono adicional'}
-                      </p>
-                    </div>
-                    <span
-                      className={`rounded-full px-2.5 py-1 text-[11px] font-bold ${
-                        p.status === 'confirmed'
-                          ? 'bg-emerald-100 text-emerald-800'
-                          : p.status === 'rejected'
-                          ? 'bg-rose-100 text-rose-800'
-                          : 'bg-amber-100 text-amber-800'
-                      }`}
+                {payments.map((p) => {
+                  const clipInfo = parseClipReceipt(p.receipt_url);
+                  return (
+                    <div
+                      key={p.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-100 bg-slate-50 px-3.5 py-3 text-xs"
                     >
-                      {p.status === 'confirmed'
-                        ? 'Confirmado'
-                        : p.status === 'rejected'
-                        ? 'Rechazado'
-                        : 'En revisión'}
-                    </span>
-                  </div>
-                ))}
+                      <div>
+                        <p className="font-extrabold text-slate-900">
+                          {formatMXN(
+                            p.status === 'confirmed' ? p.confirmed_amount : p.reported_amount
+                          )}
+                        </p>
+                        <p className="text-[11px] text-slate-500">
+                          {p.payment_type === 'anticipo' ? 'Anticipo inicial' : 'Abono adicional'}
+                          {clipInfo && (
+                            <span className="ml-1.5 font-bold text-blue-700">
+                              · 💳 Clip{clipInfo.receiptNo ? ` #${clipInfo.receiptNo}` : ''}
+                            </span>
+                          )}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {clipInfo && p.status === 'pending' && (
+                          <button
+                            type="button"
+                            disabled={verifyingClip}
+                            onClick={() => handleVerifyClipPayments(selectedReservation)}
+                            className="rounded-lg border border-blue-200 bg-white px-2 py-1 text-[10px] font-extrabold text-blue-700 hover:bg-blue-50 disabled:opacity-50"
+                            style={{ cursor: 'pointer' }}
+                          >
+                            {verifyingClip ? '...' : 'Verificar'}
+                          </button>
+                        )}
+                        <span
+                          className={`rounded-full px-2.5 py-1 text-[11px] font-bold ${
+                            p.status === 'confirmed'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : p.status === 'rejected'
+                              ? 'bg-rose-100 text-rose-800'
+                              : 'bg-amber-100 text-amber-800'
+                          }`}
+                        >
+                          {p.status === 'confirmed'
+                            ? 'Confirmado'
+                            : p.status === 'rejected'
+                            ? 'Rechazado'
+                            : clipInfo
+                            ? 'Pendiente Clip'
+                            : 'En revisión'}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
