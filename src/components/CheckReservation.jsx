@@ -497,6 +497,11 @@ export default function CheckReservation({
           if (freshRes) {
             setSelectedReservation(freshRes);
           }
+          try {
+            localStorage.removeItem('tt_booking_draft_v1');
+          } catch {
+            // ignore
+          }
           await loadPaymentsForReservation(target.id);
           if (onDataUpdated) await onDataUpdated();
 
@@ -2124,10 +2129,16 @@ export default function CheckReservation({
                 className={`rounded-full px-3 py-1 text-xs font-extrabold ${
                   isPaidInFull
                     ? 'bg-emerald-100 text-emerald-800'
+                    : String(selectedReservation.status || '').toLowerCase() === 'pendiente_pago_tarjeta' && effectivePaid <= 0
+                    ? 'bg-rose-100 text-rose-800'
                     : 'bg-amber-100 text-amber-800'
                 }`}
               >
-                {isPaidInFull ? '✓ Liquidada' : 'Lugar apartado'}
+                {isPaidInFull
+                  ? '✓ Liquidada'
+                  : String(selectedReservation.status || '').toLowerCase() === 'pendiente_pago_tarjeta' && effectivePaid <= 0
+                  ? 'Pago con tarjeta pendiente'
+                  : 'Lugar apartado'}
               </span>
               {tripConcluded && (
                 <span className="rounded-full bg-slate-200 px-3 py-1 text-xs font-bold text-slate-700">

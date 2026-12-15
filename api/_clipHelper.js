@@ -17,10 +17,12 @@ export function getSupabaseServerConfig() {
   const url = String(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '')
     .trim()
     .replace(/\/+$/, '');
-  const serviceKey = String(process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const serviceKey = String(
+    process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SECRET_KEY || ''
+  ).trim();
   if (!url || !serviceKey) {
     throw new Error(
-      'Faltan las variables SUPABASE_URL y SUPABASE_SERVICE_ROLE_KEY en Vercel (Settings -> Environment Variables).'
+      'Faltan las variables SUPABASE_URL y SUPABASE_SERVICE_ROLE_KEY (o SUPABASE_SECRET_KEY) en Vercel (Settings -> Environment Variables).'
     );
   }
   return { url, serviceKey };
@@ -28,11 +30,16 @@ export function getSupabaseServerConfig() {
 
 export async function supabaseRest(path, { method = 'GET', body = undefined, prefer = '' } = {}) {
   const { url, serviceKey } = getSupabaseServerConfig();
+  const isOpaqueSecretKey = serviceKey.startsWith('sb_secret_');
   const headers = {
     apikey: serviceKey,
-    Authorization: `Bearer ${serviceKey}`,
     Accept: 'application/json',
   };
+  // Las nuevas llaves sb_secret_ no son JWT y solo deben enviarse en el header apikey;
+  // las llaves legacy service_role (eyJ...) requieren Authorization: Bearer.
+  if (!isOpaqueSecretKey) {
+    headers.Authorization = `Bearer ${serviceKey}`;
+  }
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
   }
@@ -212,6 +219,8 @@ export async function syncClipPaymentByRequestId(paymentRequestId, knownPayRow =
       );
       const resObj = Array.isArray(resRows) && resRows.length > 0 ? resRows[0] : null;
       if (resObj) {
+        const wasUnpaidCardDraft =
+          String(resObj.status || '').trim().toLowerCase() === 'pendiente_pago_tarjeta';
         const nextPaid = Math.round(((Number(resObj.total_paid) || 0) + paidAmount) * 100) / 100;
         const totalAmt = Number(resObj.total_amount) || 0;
         const nextFinStatus = computeFinancialStatus(totalAmt, nextPaid);
@@ -223,7 +232,9 @@ export async function syncClipPaymentByRequestId(paymentRequestId, knownPayRow =
             total_paid: nextPaid,
             financial_status: nextFinStatus,
             status: nextStatus,
-            reviewed_by_agency: true,
+            // Si era borrador nuevo recien pagado en Clip, aparece como reserva nueva en el panel;
+            // si es un abono posterior ya confirmado, queda marcado como revisado.
+            reviewed_by_agency: !wasUnpaidCardDraft,
           },
         });
       }

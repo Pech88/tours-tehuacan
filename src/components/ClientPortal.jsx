@@ -383,6 +383,11 @@ export default function ClientPortal({
   );
   const [receiptFile, setReceiptFile] = useState(null);
   const [cardManualMode, setCardManualMode] = useState(false);
+  const [pendingClipRes, setPendingClipRes] = useState(() =>
+    hasUsableDraft && initialDraft.pendingClipRes?.id && initialDraft.pendingClipRes?.folio
+      ? initialDraft.pendingClipRes
+      : null
+  );
   const [reportedDeposit, setReportedDeposit] = useState(() =>
     hasUsableDraft ? String(initialDraft.reportedDeposit || '') : ''
   );
@@ -807,6 +812,7 @@ export default function ClientPortal({
       hasSignature,
       signatureDataUrl,
       reportedDeposit,
+      pendingClipRes,
       savedAt: Date.now(),
     });
   }, [
@@ -841,6 +847,7 @@ export default function ClientPortal({
     hasSignature,
     signatureDataUrl,
     reportedDeposit,
+    pendingClipRes,
   ]);
 
   // Restaurar dibujo de firma en el canvas si el cliente vuelve al Paso 5
@@ -926,6 +933,7 @@ export default function ClientPortal({
     setLapInfants(0);
     setSingleAdultRoomMode('shared');
     setPaymentMethod('cash');
+    setPendingClipRes(null);
     setRoomArrangement(
       firstPkgHasLodging ? buildDefaultRoomArrangement(initialAdults) : []
     );
@@ -1479,7 +1487,8 @@ export default function ClientPortal({
   };
 
   const handleSubmitReservation = async (e) => {
-    e.preventDefault();
+    if (e && typeof e.preventDefault === 'function') e.preventDefault();
+    if (submitting) return;
     setStepError('');
 
     if (!selectedTour) return;
@@ -1561,8 +1570,9 @@ export default function ClientPortal({
         }
       }
 
-      // 3. Generar folio y subir comprobante a Storage (solo si NO es pago directo en línea con Clip)
-      const folio = generateSecureFolio('TT');
+      // 3. Reutilizar folio si ya existe un borrador Clip sin pagar de este mismo intento, o generar folio nuevo
+      const reuseExistingDraft = Boolean(pendingClipRes?.id && pendingClipRes?.folio);
+      const folio = reuseExistingDraft ? pendingClipRes.folio : generateSecureFolio('TT');
       let receiptUrl = '';
       if (!isClipOnlineFlow && receiptFile) {
         const safeFileName = `${folio}_${Date.now()}_${receiptFile.name.replace(
@@ -1664,35 +1674,65 @@ export default function ClientPortal({
         receipt_url: receiptUrl || null,
         signature_url: signatureDataUrl || null,
         status: isClipOnlineFlow ? 'pendiente_pago_tarjeta' : 'pendiente_confirmacion',
+        reviewed_by_agency: isClipOnlineFlow ? true : false,
         package_selections: packageSelectionsPayload,
         room_arrangement: roomSummaryInfo.roomArrangementPayload,
         room_summary: roomSummaryInfo.roomSummaryText,
       };
 
-      const { data: createdRes, error: insertError } = await supabase
-        .from('reservations')
-        .insert([insertPayload])
-        .select()
-        .single();
+      let createdRes = null;
+      let createdBrandNewRow = false;
 
-      if (insertError) {
-        if (String(insertError.code) === '23502' && String(insertError.message || '').includes('curp')) {
-          setStepError(
-            'Falta ejecutar el SQL en Supabase para hacer opcional la columna CURP en la tabla reservations.'
-          );
-          setSubmitting(false);
-          return;
+      if (reuseExistingDraft) {
+        const { data: updatedDraft, error: updErr } = await supabase
+          .from('reservations')
+          .update(insertPayload)
+          .eq('id', pendingClipRes.id)
+          .eq('status', 'pendiente_pago_tarjeta')
+          .select()
+          .maybeSingle();
+
+        if (!updErr && updatedDraft?.id) {
+          createdRes = updatedDraft;
         }
-        throw insertError;
       }
 
+      if (!createdRes) {
+        const finalInsertPayload = reuseExistingDraft
+          ? { ...insertPayload, folio: generateSecureFolio('TT') }
+          : insertPayload;
+        const { data: insertedRow, error: insertError } = await supabase
+          .from('reservations')
+          .insert([finalInsertPayload])
+          .select()
+          .single();
+
+        if (insertError) {
+          if (String(insertError.code) === '23502' && String(insertError.message || '').includes('curp')) {
+            setStepError(
+              'Falta ejecutar el SQL en Supabase para hacer opcional la columna CURP en la tabla reservations.'
+            );
+            setSubmitting(false);
+            return;
+          }
+          throw insertError;
+        }
+        createdRes = insertedRow;
+        createdBrandNewRow = true;
+      }
+
+      const activeFolio = createdRes.folio || folio;
+
       if (isClipOnlineFlow) {
+        const nextPendingRef = { id: createdRes.id, folio: activeFolio };
+        setPendingClipRes(nextPendingRef);
+
         const clipResp = await fetch('/api/clip-create', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             reservationId: createdRes.id,
-            folio,
+            folio: activeFolio,
             amount: reportedAmountNum,
             paymentType: 'anticipo',
             offers3Msi: pricing.offers3Msi,
@@ -1700,11 +1740,13 @@ export default function ClientPortal({
         });
         const clipJson = await clipResp.json().catch(() => ({}));
         if (!clipResp.ok || !clipJson?.payment_request_url) {
-          // Limpiar la reservación recién creada si falló la generación del enlace en Clip
-          try {
-            await supabase.from('reservations').delete().eq('id', createdRes.id);
-          } catch {
-            // ignore cleanup error
+          if (createdBrandNewRow) {
+            try {
+              await supabase.from('reservations').delete().eq('id', createdRes.id);
+              setPendingClipRes(null);
+            } catch {
+              // ignore cleanup error
+            }
           }
           throw new Error(
             clipJson?.error ||
@@ -1712,8 +1754,42 @@ export default function ClientPortal({
           );
         }
 
-        clearBookingDraftStorage();
-        setRestoredNotice(false);
+        // Conservar pendingClipRes en localStorage por si el cliente pulsa "Atrás" desde Clip sin pagar
+        writeBookingDraft({
+          step: 6,
+          selectedTourId,
+          selectedDateId,
+          promoInput,
+          appliedPromoCode,
+          packageCounts,
+          hasChildSeats,
+          hasLapInfants,
+          lapInfants,
+          roomArrangement,
+          singleAdultRoomMode,
+          paymentMethod,
+          holderFirstName,
+          holderLastName,
+          holderName,
+          phone,
+          email,
+          emergencyName,
+          emergencyPhone,
+          emergencyContact,
+          emailConsent,
+          attendeeEntries,
+          attendeeNames,
+          attendeeAges,
+          lapInfantEntries,
+          lapInfantNames,
+          contractAccepted,
+          hasSignature,
+          signatureDataUrl,
+          reportedDeposit: String(reportedAmountNum),
+          pendingClipRes: nextPendingRef,
+          savedAt: Date.now(),
+        });
+
         window.location.href = clipJson.payment_request_url;
         return;
       }
@@ -1733,7 +1809,7 @@ export default function ClientPortal({
       const passImgUrl = await generateBoardingPassDataUrl({
         templateUrl: ticketTemplateUrl,
         tourImageUrl: tourImgUrl,
-        folio,
+        folio: activeFolio,
         holderName: holderName.trim(),
         tourTitle: selectedTour.title,
         departureDate: effectiveDepartureDate,
@@ -1760,7 +1836,7 @@ export default function ClientPortal({
           window.history.replaceState(
             window.history.state || null,
             '',
-            `${window.location.pathname || '/'}?folio=${encodeURIComponent(folio)}`
+            `${window.location.pathname || '/'}?folio=${encodeURIComponent(activeFolio)}`
           );
         } catch {
           // ignore
@@ -1918,6 +1994,7 @@ export default function ClientPortal({
     setContractAccepted(false);
     setReceiptFile(null);
     setCardManualMode(false);
+    setPendingClipRes(null);
     clearSignature();
     setStepError('');
     if (navHistory) {
@@ -3946,7 +4023,7 @@ export default function ClientPortal({
         <form
           id="tt-final-booking-form"
           key="step-6"
-          onSubmit={handleSubmitReservation}
+          onSubmit={(e) => e.preventDefault()}
           className="tt-step-enter space-y-5"
         >
           {/* Desglose final */}
@@ -4515,6 +4592,7 @@ export default function ClientPortal({
 
               {step < 6 ? (
                 <button
+                  key="tt-btn-next-step"
                   type="button"
                   onClick={handleNextStep}
                   className={`rounded-2xl bg-blue-600 px-7 py-3.5 text-sm font-extrabold text-white shadow-sm transition hover:bg-blue-700 ${
@@ -4526,8 +4604,9 @@ export default function ClientPortal({
                 </button>
               ) : (
                 <button
-                  type="submit"
-                  form="tt-final-booking-form"
+                  key="tt-btn-final-action"
+                  type="button"
+                  onClick={handleSubmitReservation}
                   disabled={submitting}
                   className={`w-full rounded-2xl px-7 py-3.5 text-sm font-extrabold text-white shadow-sm transition disabled:opacity-60 ${
                     paymentMethod === 'card' && !cardManualMode

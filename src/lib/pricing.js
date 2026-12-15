@@ -738,7 +738,12 @@ export function getOccupiedSeatsForDate(dateObj, reservations = []) {
   if (!dateObj || !Array.isArray(reservations)) return 0;
   return reservations.reduce((sum, res) => {
     const st = String(res?.status || '').trim().toLowerCase();
-    if (st === 'cancelada' || st === 'cancelled' || st === 'rechazada') {
+    if (
+      st === 'cancelada' ||
+      st === 'cancelled' ||
+      st === 'rechazada' ||
+      (st === 'pendiente_pago_tarjeta' && (Number(res?.total_paid) || 0) <= 0)
+    ) {
       return sum;
     }
 
@@ -1043,7 +1048,14 @@ export function getPromoCodeStats(codeStr, reservations = []) {
 
   reservations.forEach((res) => {
     const st = String(res?.status || '').trim().toLowerCase();
-    if (st === 'cancelada' || st === 'cancelled' || st === 'rechazada') return;
+    if (
+      st === 'cancelada' ||
+      st === 'cancelled' ||
+      st === 'rechazada' ||
+      (st === 'pendiente_pago_tarjeta' && (Number(res?.total_paid) || 0) <= 0)
+    ) {
+      return;
+    }
     const used = String(res?.promo_code_used || '').trim().toUpperCase();
     if (used !== target) return;
     reservationCount += 1;

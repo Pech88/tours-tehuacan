@@ -456,6 +456,7 @@ export default function AgencyPanel({
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [tourFilter, setTourFilter] = useState('ALL');
   const [hideArchivedInRes, setHideArchivedInRes] = useState(false);
+  const [showUnpaidCardDrafts, setShowUnpaidCardDrafts] = useState(false);
   const [selectedReservationId, setSelectedReservationId] = useState(
     () => savedAgencyDraft?.selectedReservationId || null
   );
@@ -1163,16 +1164,21 @@ export default function AgencyPanel({
       const computedStatus = computeFinancialStatus(finalTotal, effectivePaid);
 
       const rawStatus = normalizeStatus(res.status);
+      const isAbandonedClipDraft =
+        rawStatus === 'pendiente_pago_tarjeta' &&
+        effectivePaid <= 0 &&
+        !resPayments.some(isPaymentConfirmed);
+
       const isUnreviewedNew =
+        !isAbandonedClipDraft &&
         !Boolean(res.reviewed_by_agency) &&
         (!rawStatus ||
           rawStatus === 'pendiente_confirmacion' ||
-          rawStatus === 'pendiente_pago_tarjeta' ||
           rawStatus === 'reservada' ||
           rawStatus === 'nueva' ||
           rawStatus === 'pendiente');
 
-      const needsReview = pendingPayments.length > 0 || isUnreviewedNew;
+      const needsReview = !isAbandonedClipDraft && (pendingPayments.length > 0 || isUnreviewedNew);
 
       const attendeesText = Array.isArray(res.attendee_names)
         ? res.attendee_names.join(', ')
@@ -1205,6 +1211,7 @@ export default function AgencyPanel({
         resPayments,
         pendingPayments,
         latestConfirmedPayment,
+        isAbandonedClipDraft,
         isUnreviewedNew,
         needsReview,
         finalTotal,
@@ -1230,6 +1237,16 @@ export default function AgencyPanel({
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'es'));
   }, [enrichedReservations]);
 
+  const abandonedClipDrafts = useMemo(
+    () => enrichedReservations.filter((r) => r.isAbandonedClipDraft),
+    [enrichedReservations]
+  );
+
+  const realReservationsCount = useMemo(
+    () => enrichedReservations.filter((r) => !r.isAbandonedClipDraft).length,
+    [enrichedReservations]
+  );
+
   const pendingReservations = useMemo(
     () => enrichedReservations.filter((r) => r.needsReview),
     [enrichedReservations]
@@ -1238,6 +1255,7 @@ export default function AgencyPanel({
   const filteredAllReservations = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return enrichedReservations.filter((r) => {
+      if (r.isAbandonedClipDraft && !showUnpaidCardDrafts) return false;
       if (hideArchivedInRes && r.isInactiveOrDeletedTour) return false;
       if (tourFilter !== 'ALL') {
         if (String(tourFilter).startsWith('DELETED::')) {
@@ -1272,7 +1290,7 @@ export default function AgencyPanel({
 
       return haystack.includes(q);
     });
-  }, [enrichedReservations, searchQuery, statusFilter, tourFilter, hideArchivedInRes]);
+  }, [enrichedReservations, searchQuery, statusFilter, tourFilter, hideArchivedInRes, showUnpaidCardDrafts]);
 
   const visibleList =
     activeTab === 'pending' ? pendingReservations : filteredAllReservations;
@@ -1668,6 +1686,30 @@ export default function AgencyPanel({
       await onRefreshAll?.();
     } catch (err) {
       setErrorMsg(err?.message || 'No se pudo eliminar la reservación.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCleanupAbandonedClipDrafts = async () => {
+    if (abandonedClipDrafts.length === 0) return;
+    clearMessages();
+    const ok = window.confirm(
+      `¿Eliminar ${abandonedClipDrafts.length} intento(s) de pago con tarjeta sin completar? No afecta ninguna reservación pagada ni confirmada.`
+    );
+    if (!ok) return;
+    setBusy(true);
+    try {
+      const ids = abandonedClipDrafts.map((r) => r.id);
+      await supabase.from('reservation_payments').delete().in('reservation_id', ids);
+      const { error } = await supabase.from('reservations').delete().in('id', ids);
+      if (error) throw error;
+      setShowUnpaidCardDrafts(false);
+      setSelectedReservationId(null);
+      setFeedback(`Se limpiaron ${ids.length} intento(s) de tarjeta sin pago.`);
+      await onRefreshAll?.();
+    } catch (err) {
+      setErrorMsg(err?.message || 'No se pudieron limpiar los intentos sin pago.');
     } finally {
       setBusy(false);
     }
@@ -2843,6 +2885,7 @@ export default function AgencyPanel({
   const excelAvailableDates = useMemo(() => {
     const dateSet = new Set();
     enrichedReservations.forEach((r) => {
+      if (r.isAbandonedClipDraft) return;
       if (hideArchivedInExcel && r.isInactiveOrDeletedTour) return;
       if (excelTourFilter !== 'ALL') {
         if (String(excelTourFilter).startsWith('DELETED::')) {
@@ -2859,6 +2902,7 @@ export default function AgencyPanel({
 
   const excelRows = useMemo(() => {
     return enrichedReservations.filter((r) => {
+      if (r.isAbandonedClipDraft) return false;
       if (hideArchivedInExcel && r.isInactiveOrDeletedTour) {
         return false;
       }
@@ -3636,7 +3680,7 @@ export default function AgencyPanel({
                 : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
             }`}
           >
-            Todas las reservaciones ({enrichedReservations.length})
+            Todas las reservaciones ({realReservationsCount})
           </button>
 
           <button
@@ -3805,6 +3849,30 @@ export default function AgencyPanel({
                   </span>
                 </div>
               )}
+              {abandonedClipDrafts.length > 0 && (
+                <div className="sm:col-span-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
+                  <span className="text-slate-700">
+                    <strong>{abandonedClipDrafts.length}</strong> intento(s) de pago con tarjeta sin completar (ocultos y sin ocupar lugares).
+                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowUnpaidCardDrafts((v) => !v)}
+                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-100"
+                    >
+                      {showUnpaidCardDrafts ? 'Ocultar intentos' : 'Ver / verificar en Clip'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={handleCleanupAbandonedClipDrafts}
+                      className="rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-rose-700 disabled:opacity-50"
+                    >
+                      Limpiar intentos sin pago
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -3904,6 +3972,11 @@ export default function AgencyPanel({
                           {res.pendingPayments.length > 0 && (
                             <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[11px] font-semibold text-blue-800">
                               {res.pendingPayments.length} comprobante(s) por validar
+                            </span>
+                          )}
+                          {res.isAbandonedClipDraft && (
+                            <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[11px] font-semibold text-rose-800">
+                              Tarjeta sin pagar (oculto)
                             </span>
                           )}
                           {res.isDeletedTour && (
