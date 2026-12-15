@@ -69,13 +69,24 @@ export default async function handler(req, res) {
     const allow3Msi = Boolean(offers3Msi) && amount >= 300;
     const baseUrl = getRequestBaseUrl(req);
     const kindLabel = paymentType === 'abono' ? 'Abono' : 'Anticipo';
-    const purchaseDesc = `${kindLabel} ${reservation.folio} · ${reservation.tour_title || 'Tours Tehuacán'}`.slice(
+    const purchaseDesc = `${kindLabel} ${reservation.folio} - ${reservation.tour_title || 'Tours Tehuacán'}`.slice(
       0,
       250
     );
-    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000)
+      .toISOString()
+      .replace(/\.\d{3}Z$/, 'Z');
 
-    const buildPayload = (includeEmptyInstallments = false) => ({
+    // IMPORTANTE: Nunca enviar installments_msi: [] (arreglo vacío rompe la pantalla pago.clip.mx/v3).
+    // Cuando amount < 300 o no aplica 3 MSI, simplemente omitimos installments_msi.
+    const customPaymentOptions = {
+      payment_method_types: ['debit', 'credit'],
+    };
+    if (allow3Msi) {
+      customPaymentOptions.installments_msi = [3];
+    }
+
+    const payload = {
       amount,
       currency: 'MXN',
       purchase_description: purchaseDesc,
@@ -88,26 +99,16 @@ export default async function handler(req, res) {
       webhook_url: `${baseUrl}/api/clip-webhook`,
       override_settings: {
         locale: 'es-MX',
+        tip_enabled: false,
       },
-      custom_payment_options: {
-        // Solo pagos con tarjeta (débito y crédito), sin OXXO/efectivo
-        payment_method_types: ['debit', 'credit'],
-        ...(allow3Msi
-          ? { installments_msi: [3] }
-          : includeEmptyInstallments
-          ? { installments_msi: [] }
-          : {}),
-      },
+      custom_payment_options: customPaymentOptions,
       metadata: {
         external_reference: `${reservation.folio}:${paymentType}`,
       },
-    });
+    };
 
-    // 3. Crear link de pago en Clip (si no ofrece 3 MSI intentamos primero con [] y si Clip rechaza [], reintentamos omitiendo el campo)
-    let clipResp = await createClipCheckoutLink(buildPayload(!allow3Msi));
-    if (!clipResp.ok && !allow3Msi && clipResp.status === 400) {
-      clipResp = await createClipCheckoutLink(buildPayload(false));
-    }
+    // 3. Crear link de pago en Clip
+    const clipResp = await createClipCheckoutLink(payload);
 
     if (!clipResp.ok || !clipResp.data?.payment_request_url || !clipResp.data?.payment_request_id) {
       const errDetail =
