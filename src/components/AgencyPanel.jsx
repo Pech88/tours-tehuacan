@@ -82,6 +82,30 @@ function formatExcelNumber(value) {
   return Number.isInteger(num) ? String(num) : num.toFixed(2);
 }
 
+function formatDateTimeMX(isoOrDate) {
+  if (!isoOrDate) return '';
+  const d = new Date(isoOrDate);
+  if (Number.isNaN(d.getTime())) return formatDateDMY(isoOrDate);
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const yyyy = d.getFullYear();
+  let hours = d.getHours();
+  const mins = String(d.getMinutes()).padStart(2, '0');
+  const ampm = hours >= 12 ? 'PM' : 'AM';
+  hours = hours % 12 || 12;
+  return `${dd}/${mm}/${yyyy} · ${hours}:${mins} ${ampm}`;
+}
+
+function formatDateOnlyLocal(isoOrDate) {
+  if (!isoOrDate) return '';
+  const d = new Date(isoOrDate);
+  if (Number.isNaN(d.getTime())) return formatDateDMY(isoOrDate);
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const yyyy = d.getFullYear();
+  return `${dd}/${mm}/${yyyy}`;
+}
+
 function formatWhatsAppPhone(phone) {
   const digits = String(phone || '').replace(/\D/g, '');
   if (!digits) return '';
@@ -3796,6 +3820,14 @@ export default function AgencyPanel({
             <p className="text-sm text-slate-600">
               {res.tourTitle} {res.departureDate ? `(${formatDateDMY(res.departureDate)})` : ''}
             </p>
+            {(res.created_at || res.contract_accepted_at) && (
+              <p className="mt-0.5 text-xs font-medium text-slate-500">
+                🗓️ Reservada el:{' '}
+                <span className="font-semibold text-slate-700">
+                  {formatDateTimeMX(res.created_at || res.contract_accepted_at)}
+                </span>
+              </p>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -4053,6 +4085,11 @@ export default function AgencyPanel({
                             </span>
                           )}
                         </p>
+                        {pay.created_at && (
+                          <p className="mt-0.5 text-[11px] font-medium text-slate-500">
+                            Registrado el: {formatDateTimeMX(pay.created_at)}
+                          </p>
+                        )}
                       </div>
                       <div className="flex items-center gap-1.5">
                         {isLatestConfirmed && (
@@ -4739,6 +4776,11 @@ export default function AgencyPanel({
                       <p className="text-xs text-slate-600">
                         {res.tourTitle} {res.departureDate ? `· ${formatDateDMY(res.departureDate)}` : ''}
                       </p>
+                      {(res.created_at || res.contract_accepted_at) && (
+                        <p className="mt-0.5 text-[11px] text-slate-400">
+                          Reservada: {formatDateTimeMX(res.created_at || res.contract_accepted_at)}
+                        </p>
+                      )}
                       <div className="mt-2 flex items-center justify-between text-xs text-slate-700">
                         <span>
                           Asientos: <strong>{res.totalSeats}</strong>
@@ -4941,6 +4983,11 @@ export default function AgencyPanel({
                           )}
                           {renderCopyButton(r.holder_name || '', `holder-${r.id}`, 'Titular')}
                         </div>
+                        {(r.created_at || r.contract_accepted_at) && (
+                          <p className="mt-0.5 text-[10px] text-slate-400">
+                            Reservada: {formatDateTimeMX(r.created_at || r.contract_accepted_at)}
+                          </p>
+                        )}
                       </td>
 
                       <td className="px-3 py-2.5 align-middle whitespace-nowrap">
@@ -7564,6 +7611,12 @@ export default function AgencyPanel({
             <div className="grid gap-2.5 text-xs sm:grid-cols-2">
               {[
                 { key: 'folio', label: 'Folio', display: excelDetailRes.folio || '—', copy: excelDetailRes.folio || '' },
+                {
+                  key: 'created',
+                  label: 'Fecha de reservación',
+                  display: formatDateTimeMX(excelDetailRes.created_at || excelDetailRes.contract_accepted_at) || '—',
+                  copy: formatDateOnlyLocal(excelDetailRes.created_at || excelDetailRes.contract_accepted_at) || '',
+                },
                 { key: 'tour', label: 'Tour', display: excelDetailRes.tourTitle, copy: excelDetailRes.tourTitle },
                 { key: 'date', label: 'Fecha de salida', display: formatDateDMY(excelDetailRes.departureDate) || '—', copy: formatDateDMY(excelDetailRes.departureDate) || '' },
                 { key: 'holder', label: 'Titular', display: excelDetailRes.holder_name || '—', copy: excelDetailRes.holder_name || '' },
@@ -7731,17 +7784,24 @@ export default function AgencyPanel({
                     key={pay.id}
                     className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 px-3 py-2 text-xs"
                   >
-                    <span>
-                      <strong>
-                        {pay.payment_type === 'anticipo' ? 'Anticipo' : 'Abono'}
-                      </strong>{' '}
-                      · Reportado: {formatMXN(pay.reported_amount || 0)}
-                      {isPaymentConfirmed(pay) && (
-                        <span className="ml-1.5 font-semibold text-emerald-700">
-                          (Confirmado: {formatMXN(pay.confirmed_amount || 0)})
-                        </span>
+                    <div>
+                      <span>
+                        <strong>
+                          {pay.payment_type === 'anticipo' ? 'Anticipo' : 'Abono'}
+                        </strong>{' '}
+                        · Reportado: {formatMXN(pay.reported_amount || 0)}
+                        {isPaymentConfirmed(pay) && (
+                          <span className="ml-1.5 font-semibold text-emerald-700">
+                            (Confirmado: {formatMXN(pay.confirmed_amount || 0)})
+                          </span>
+                        )}
+                      </span>
+                      {pay.created_at && (
+                        <p className="mt-0.5 text-[10px] text-slate-500">
+                          Registrado el: {formatDateTimeMX(pay.created_at)}
+                        </p>
                       )}
-                    </span>
+                    </div>
                     <div className="flex items-center gap-2">
                       {pay.receipt_url && (() => {
                         const clipInfo = parseClipReceipt(pay.receipt_url);
