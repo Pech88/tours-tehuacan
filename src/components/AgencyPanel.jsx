@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { supabase, BRAND_INFO, BANK_ACCOUNTS } from '../lib/supabase';
 import {
+  generateSecureFolio,
   generateBoardingPassDataUrl,
   generateStoryShareDataUrl,
   buildReservationDirectLink,
@@ -34,6 +35,9 @@ import {
   normalizePromoCode,
   formatPromoBenefitLabel,
   getPromoCodeStatus,
+  calculateMultiPackagePricing,
+  buildTripContactName,
+  normalizeSearchText,
 } from '../lib/pricing';
 
 function normalizeStatus(status) {
@@ -507,6 +511,7 @@ export default function AgencyPanel({
   const createEmptyTourForm = () => ({
     id: null,
     title: '',
+    contact_keyword: '',
     description: '',
     transport_type: 'Autobús',
     card_media_id: '',
@@ -541,6 +546,7 @@ export default function AgencyPanel({
         return_date: '',
         return_time: '',
         total_seats: '47',
+        whatsapp_group_url: '',
         is_active: true,
       },
     ],
@@ -634,6 +640,11 @@ export default function AgencyPanel({
 
   // Editor manual completo de cualquier dato de una reservación
   const [resEditModal, setResEditModal] = useState(null);
+  // Nuevas funciones: sincronización Google Contacts, alta manual, cambio de viaje y grupo WA
+  const [syncingContactId, setSyncingContactId] = useState(null);
+  const [manualBookingModal, setManualBookingModal] = useState(null);
+  const [transferModal, setTransferModal] = useState(null);
+  const [waGroupModal, setWaGroupModal] = useState(null);
 
   // Wrappers de navegación con History API real (cada apertura crea una entrada genuina)
   const openPreviewModal = (nextModal) => {
@@ -759,6 +770,8 @@ export default function AgencyPanel({
       room_summary: String(res.room_summary || ''),
       room_arrangement: rawRooms,
       attendee_names: rawAttendees.length > 0 ? rawAttendees : [String(res.holder_name || '')],
+      contact_name: String(res.contact_name || ''),
+      client_notes: String(res.client_notes || ''),
       agency_notes: String(res.agency_notes || ''),
     });
   };
@@ -894,6 +907,8 @@ export default function AgencyPanel({
         room_arrangement: cleanedRooms,
         room_summary: resEditModal.room_summary.trim(),
         package_selections: nextPackageSelections,
+        contact_name: String(resEditModal.contact_name || '').trim(),
+        client_notes: String(resEditModal.client_notes || '').trim(),
         agency_notes: resEditModal.agency_notes || '',
         reviewed_by_agency: true,
       };
@@ -918,6 +933,629 @@ export default function AgencyPanel({
     } finally {
       setBusy(false);
     }
+  };
+
+  // Sincronización con Google Contacts (Gmail de Tours Tehuacán)
+  const syncContactForReservation = async (reservationId, { silent = true } = {}) => {
+    if (!reservationId) return null;
+    if (!silent) {
+      clearMessages();
+      setSyncingContactId(reservationId);
+    }
+    try {
+      const resp = await fetch('/api/sync-contact', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reservationId }),
+      });
+      const json = await resp.json().catch(() => ({}));
+      if (!silent) {
+        if (json?.syncedToGoogle) {
+          setFeedback(
+            json.existed
+              ? `Contacto ya existía en Gmail como "${json.contactName}" (se conservó intacto y quedó vinculado a la reserva).`
+              : `Contacto guardado en Google Contacts como "${json.contactName}".`
+          );
+        } else if (json?.ok && !json?.configured) {
+          setFeedback(
+            `Nombre de contacto calculado: "${json.contactName || '—'}". Falta configurar GOOGLE_CONTACTS_WEBHOOK_URL en Vercel para guardarlo automáticamente en Gmail.`
+          );
+        } else if (json?.googleError) {
+          setErrorMsg(`No se pudo guardar en Google Contacts: ${json.googleError}`);
+        } else if (json?.reason) {
+          setFeedback(`Contacto omitido: ${json.reason}`);
+        }
+        await onRefreshAll?.();
+      }
+      return json;
+    } catch (err) {
+      if (!silent) {
+        setErrorMsg(err?.message || 'Error al conectar con la sincronización de Google Contacts.');
+      }
+      return null;
+    } finally {
+      if (!silent) {
+        setSyncingContactId(null);
+      }
+    }
+  };
+
+  // ============================================================================
+  // ALTA MANUAL DE RESERVACIÓN DESDE AGENCIA (permite $0 y campos opcionales)
+  // ============================================================================
+  const computeSuggestedTotalForModal = ({ tourId, packageCounts, paymentMethod }) => {
+    const tourObj = toursById[String(tourId)] || null;
+    if (!tourObj) return { total: 0, adultUnit: 0, childUnit: 0, lines: [] };
+    const calc = calculateMultiPackagePricing({
+      tour: tourObj,
+      packageCounts,
+      paymentMethod: paymentMethod === 'card' ? 'card' : 'cash',
+      hasValidPromoCode: false,
+    });
+    return {
+      total: calc.totalAmount || 0,
+      adultUnit: calc.adultUnitPrice || 0,
+      childUnit: calc.childUnitPrice || 0,
+      lines: calc.activeLines || [],
+      paymentMethodLabel: calc.paymentMethodLabel,
+    };
+  };
+
+  const openManualBookingModal = () => {
+    clearMessages();
+    const defaultTour = activeToursList[0] || orderedTours[0] || null;
+    const datesForDefault = defaultTour
+      ? tourDates.filter((d) => String(d.tour_id) === String(defaultTour.id) && d.is_active !== false)
+      : [];
+    const defaultDate = datesForDefault[0] || null;
+    const pkgs = defaultTour ? normalizeTourPackages(defaultTour) : [];
+    const initCounts = {};
+    pkgs.forEach((p, idx) => {
+      initCounts[p.id] = { adults: idx === 0 ? 1 : 0, children: 0 };
+    });
+    const sug = defaultTour
+      ? computeSuggestedTotalForModal({
+          tourId: defaultTour.id,
+          packageCounts: initCounts,
+          paymentMethod: 'cash',
+        })
+      : { total: 0 };
+
+    if (!manualBookingModal) {
+      navHistory?.push('agency:manualBooking', () => setManualBookingModal(null));
+    }
+    setManualBookingModal({
+      tour_id: defaultTour ? String(defaultTour.id) : '',
+      tour_date_id: defaultDate ? String(defaultDate.id) : '',
+      packageCounts: initCounts,
+      lap_infants: '0',
+      payment_method: 'cash',
+      holder_name: '',
+      phone: '',
+      email: '',
+      emergency_contact: '',
+      attendees_text: '',
+      total_amount: String(sug.total || 0),
+      total_paid: '0',
+      client_notes: '',
+      agency_notes: '',
+    });
+  };
+
+  const closeManualBookingModal = () => {
+    if (navHistory) {
+      navHistory.pop('agency:manualBooking', () => setManualBookingModal(null));
+    } else {
+      setManualBookingModal(null);
+    }
+  };
+
+  const handleSaveManualBooking = async (e) => {
+    e.preventDefault();
+    if (!manualBookingModal) return;
+    clearMessages();
+
+    const cleanHolder = String(manualBookingModal.holder_name || '').trim();
+    if (!cleanHolder) {
+      setErrorMsg('Escribe al menos el nombre del titular.');
+      return;
+    }
+
+    const tourObj = toursById[String(manualBookingModal.tour_id)] || null;
+    if (!tourObj) {
+      setErrorMsg('Selecciona un tour para registrar la reservación.');
+      return;
+    }
+
+    const dateObj =
+      tourDates.find((d) => String(d.id) === String(manualBookingModal.tour_date_id)) || null;
+    const departureDate = dateObj?.departure_date || tourObj.departure_date || null;
+    if (!departureDate) {
+      setErrorMsg('Selecciona una fecha de salida para este tour.');
+      return;
+    }
+
+    const pkgs = normalizeTourPackages(tourObj);
+    let adultsNum = 0;
+    let childrenNum = 0;
+    pkgs.forEach((p) => {
+      const c = manualBookingModal.packageCounts?.[p.id] || { adults: 0, children: 0 };
+      adultsNum += Math.max(0, Math.floor(Number(c.adults) || 0));
+      childrenNum += Math.max(0, Math.floor(Number(c.children) || 0));
+    });
+    const totalSeatsNum = adultsNum + childrenNum;
+    if (totalSeatsNum < 1) {
+      setErrorMsg('Agrega al menos 1 lugar (adulto o niño con asiento).');
+      return;
+    }
+
+    const lapNum = Math.max(0, Math.floor(Number(manualBookingModal.lap_infants) || 0));
+    const totalAmtNum = Math.max(0, Number(manualBookingModal.total_amount) || 0);
+    const totalPaidNum = Math.max(0, Number(manualBookingModal.total_paid) || 0);
+    const pm = manualBookingModal.payment_method === 'card' ? 'card' : 'cash';
+    const sug = computeSuggestedTotalForModal({
+      tourId: tourObj.id,
+      packageCounts: manualBookingModal.packageCounts,
+      paymentMethod: pm,
+    });
+
+    const parsedAttendees = String(manualBookingModal.attendees_text || '')
+      .split(/[\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const finalAttendees = parsedAttendees.length > 0 ? parsedAttendees : [cleanHolder];
+
+    const folio = generateSecureFolio('TT');
+    const finStatus = computeFinancialStatus(totalAmtNum, totalPaidNum);
+    const resStatus = finStatus === 'Liquidada' ? 'liquidada' : 'confirmada';
+    const computedContact = buildTripContactName({
+      holderName: cleanHolder,
+      tourKeyword: tourObj.contact_keyword,
+      tourTitle: tourObj.title,
+      departureDate,
+    });
+
+    const packageSelectionsPayload = (sug.lines || []).map((line) => ({
+      package_id: line.package_id,
+      package_name: line.package_name,
+      includes_lodging: Boolean(line.includes_lodging),
+      adults: line.adults,
+      children: line.children,
+      seats: line.seats,
+      adult_unit_price: line.effective_adult_unit_price,
+      child_unit_price: line.effective_child_unit_price,
+      min_deposit_per_seat: line.min_deposit_per_seat,
+      subtotal: line.effective_subtotal,
+      payment_method: pm,
+      payment_method_label: sug.paymentMethodLabel,
+    }));
+
+    setBusy(true);
+    try {
+      const insertRow = {
+        folio,
+        tour_id: tourObj.id,
+        tour_title: tourObj.title,
+        tour_date_id: dateObj?.id || null,
+        selected_departure_date: departureDate,
+        return_date: dateObj?.return_date || null,
+        return_time: dateObj?.return_time || '',
+        transport_type: tourObj.transport_type || 'Autobús',
+        hotel_name: tourHasLodging(tourObj) ? tourObj.hotel_name || '' : '',
+        hotel_stars: tourHasLodging(tourObj) ? tourObj.hotel_stars || null : null,
+        hotel_address: tourHasLodging(tourObj) ? tourObj.hotel_address || '' : '',
+        holder_name: cleanHolder,
+        curp: null,
+        phone: String(manualBookingModal.phone || '').trim(),
+        email: String(manualBookingModal.email || '').trim(),
+        emergency_contact: String(manualBookingModal.emergency_contact || '').trim(),
+        seats: totalSeatsNum,
+        adult_seats: adultsNum,
+        child_seats: childrenNum,
+        lap_infants: lapNum,
+        attendee_names: finalAttendees,
+        promo_code_used: null,
+        adult_unit_price: sug.adultUnit || 0,
+        child_unit_price: sug.childUnit || 0,
+        total_amount: totalAmtNum,
+        total_paid: totalPaidNum,
+        financial_status: finStatus,
+        status: resStatus,
+        reviewed_by_agency: true,
+        package_selections: packageSelectionsPayload,
+        client_notes: String(manualBookingModal.client_notes || '').trim(),
+        agency_notes: String(manualBookingModal.agency_notes || '').trim(),
+        contact_name: computedContact,
+      };
+
+      const { data: created, error } = await supabase
+        .from('reservations')
+        .insert([insertRow])
+        .select()
+        .single();
+      if (error) throw error;
+
+      if (totalPaidNum > 0 && created?.id) {
+        await supabase.from('reservation_payments').insert([
+          {
+            reservation_id: created.id,
+            reported_amount: totalPaidNum,
+            confirmed_amount: totalPaidNum,
+            receipt_url: '',
+            payment_type: 'anticipo',
+            status: 'confirmed',
+          },
+        ]);
+      }
+
+      // Guardar/verificar contacto en Google Contacts incluso cuando se crea con $0
+      let contactNote = '';
+      if (created?.id && String(manualBookingModal.phone || '').replace(/\D/g, '').length >= 10) {
+        const syncRes = await syncContactForReservation(created.id, { silent: true });
+        if (syncRes?.syncedToGoogle) {
+          contactNote = syncRes.existed
+            ? ` · Contacto existente en Gmail: "${syncRes.contactName}"`
+            : ` · Contacto guardado en Gmail: "${syncRes.contactName}"`;
+        }
+      }
+
+      closeManualBookingModal();
+      setActiveTab('all');
+      setSelectedReservationId(created?.id || null);
+      setFeedback(
+        `Reservación manual ${folio} creada para ${cleanHolder} (${totalSeatsNum} lugar(es) · Abonado: ${formatMXN(totalPaidNum)})${contactNote}.`
+      );
+      await onRefreshAll?.();
+    } catch (err) {
+      setErrorMsg(
+        err?.message ||
+          'No se pudo crear la reservación manual. Verifica haber ejecutado el SQL de actualización en Supabase.'
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // ============================================================================
+  // CAMBIAR RESERVACIÓN DE UN VIAJE A OTRO (SOLO AGENCIA, CONSERVA LO ABONADO)
+  // ============================================================================
+  const openTransferModal = (res) => {
+    if (!res) return;
+    clearMessages();
+    const candidateTours = activeToursList.length > 0 ? activeToursList : orderedTours;
+    const otherTour =
+      candidateTours.find((t) => String(t.id) !== String(res.tour_id)) ||
+      candidateTours[0] ||
+      null;
+    const datesForTarget = otherTour
+      ? tourDates.filter((d) => String(d.tour_id) === String(otherTour.id) && d.is_active !== false)
+      : [];
+    const targetDate = datesForTarget[0] || null;
+    const pkgs = otherTour ? normalizeTourPackages(otherTour) : [];
+    const origAdults = Math.max(0, Number(res.adult_seats ?? res.totalSeats ?? 1) || 0);
+    const origChildren = Math.max(0, Number(res.child_seats) || 0);
+    const initCounts = {};
+    pkgs.forEach((p, idx) => {
+      initCounts[p.id] = {
+        adults: idx === 0 ? origAdults : 0,
+        children: idx === 0 ? origChildren : 0,
+      };
+    });
+    const currentPm = getReservationPaymentMethod(res);
+    const sug = otherTour
+      ? computeSuggestedTotalForModal({
+          tourId: otherTour.id,
+          packageCounts: initCounts,
+          paymentMethod: currentPm,
+        })
+      : { total: res.finalTotal };
+
+    if (!transferModal) {
+      navHistory?.push('agency:transfer', () => setTransferModal(null));
+    }
+    setTransferModal({
+      res,
+      tour_id: otherTour ? String(otherTour.id) : '',
+      tour_date_id: targetDate ? String(targetDate.id) : '',
+      packageCounts: initCounts,
+      lap_infants: String(Number(res.lap_infants) || 0),
+      payment_method: currentPm,
+      total_amount: String(sug.total || 0),
+      reset_wa_group_sent: true,
+      note_reason: '',
+    });
+  };
+
+  const closeTransferModal = () => {
+    if (navHistory) {
+      navHistory.pop('agency:transfer', () => setTransferModal(null));
+    } else {
+      setTransferModal(null);
+    }
+  };
+
+  const handleConfirmTransfer = async (e) => {
+    e.preventDefault();
+    if (!transferModal?.res) return;
+    clearMessages();
+
+    const origRes = transferModal.res;
+    const newTour = toursById[String(transferModal.tour_id)] || null;
+    if (!newTour) {
+      setErrorMsg('Selecciona el nuevo viaje destino.');
+      return;
+    }
+
+    const newDateObj =
+      tourDates.find((d) => String(d.id) === String(transferModal.tour_date_id)) || null;
+    const newDepDate = newDateObj?.departure_date || newTour.departure_date || null;
+    if (!newDepDate) {
+      setErrorMsg('Selecciona la nueva fecha de salida.');
+      return;
+    }
+
+    const pkgs = normalizeTourPackages(newTour);
+    let adultsNum = 0;
+    let childrenNum = 0;
+    pkgs.forEach((p) => {
+      const c = transferModal.packageCounts?.[p.id] || { adults: 0, children: 0 };
+      adultsNum += Math.max(0, Math.floor(Number(c.adults) || 0));
+      childrenNum += Math.max(0, Math.floor(Number(c.children) || 0));
+    });
+    const totalSeatsNum = adultsNum + childrenNum;
+    if (totalSeatsNum < 1) {
+      setErrorMsg('Debe haber al menos 1 lugar en el viaje destino.');
+      return;
+    }
+
+    const newTotal = Math.max(0, Number(transferModal.total_amount) || 0);
+    const preservedPaid = Math.max(0, Number(origRes.effectivePaid) || 0);
+    const pm = transferModal.payment_method === 'card' ? 'card' : 'cash';
+    const sug = computeSuggestedTotalForModal({
+      tourId: newTour.id,
+      packageCounts: transferModal.packageCounts,
+      paymentMethod: pm,
+    });
+
+    const nextFinStatus = computeFinancialStatus(newTotal, preservedPaid);
+    const nextStatus = nextFinStatus === 'Liquidada' ? 'liquidada' : 'confirmada';
+
+    const todayStr = formatDateDMY(getLocalTodayISO());
+    const reasonSuffix = String(transferModal.note_reason || '').trim()
+      ? ` Motivo: ${String(transferModal.note_reason).trim()}.`
+      : '';
+    const auditLine = `[${todayStr}] Cambio de viaje: de ${origRes.tourTitle} (${formatDateDMY(origRes.departureDate) || 'sin fecha'}) a ${newTour.title} (${formatDateDMY(newDepDate)}). Abonado conservado: ${formatMXN(preservedPaid)}.${reasonSuffix}`;
+    const nextAgencyNotes = [String(origRes.agency_notes || '').trim(), auditLine]
+      .filter(Boolean)
+      .join('\n');
+
+    const packageSelectionsPayload = (sug.lines || []).map((line) => ({
+      package_id: line.package_id,
+      package_name: line.package_name,
+      includes_lodging: Boolean(line.includes_lodging),
+      adults: line.adults,
+      children: line.children,
+      seats: line.seats,
+      adult_unit_price: line.effective_adult_unit_price,
+      child_unit_price: line.effective_child_unit_price,
+      min_deposit_per_seat: line.min_deposit_per_seat,
+      subtotal: line.effective_subtotal,
+      payment_method: pm,
+      payment_method_label: sug.paymentMethodLabel,
+    }));
+
+    setBusy(true);
+    try {
+      const updatePayload = {
+        tour_id: newTour.id,
+        tour_title: newTour.title,
+        tour_date_id: newDateObj?.id || null,
+        selected_departure_date: newDepDate,
+        return_date: newDateObj?.return_date || null,
+        return_time: newDateObj?.return_time || '',
+        transport_type: newTour.transport_type || 'Autobús',
+        hotel_name: tourHasLodging(newTour) ? newTour.hotel_name || '' : '',
+        hotel_stars: tourHasLodging(newTour) ? newTour.hotel_stars || null : null,
+        hotel_address: tourHasLodging(newTour) ? newTour.hotel_address || '' : '',
+        seats: totalSeatsNum,
+        adult_seats: adultsNum,
+        child_seats: childrenNum,
+        lap_infants: Math.max(0, Math.floor(Number(transferModal.lap_infants) || 0)),
+        adult_unit_price: sug.adultUnit || 0,
+        child_unit_price: sug.childUnit || 0,
+        total_amount: newTotal,
+        financial_status: nextFinStatus,
+        status: nextStatus,
+        package_selections: packageSelectionsPayload,
+        room_arrangement: tourHasLodging(newTour) ? origRes.room_arrangement || [] : [],
+        room_summary: tourHasLodging(newTour) ? origRes.room_summary || '' : '',
+        agency_notes: nextAgencyNotes,
+        reviewed_by_agency: true,
+      };
+      if (transferModal.reset_wa_group_sent) {
+        updatePayload.wa_group_sent_at = null;
+      }
+
+      const { error } = await supabase
+        .from('reservations')
+        .update(updatePayload)
+        .eq('id', origRes.id);
+      if (error) throw error;
+
+      setManualEdits((prev) => {
+        const copy = { ...prev };
+        delete copy[origRes.id];
+        return copy;
+      });
+      closeTransferModal();
+      setFeedback(
+        `Reservación ${origRes.folio} cambiada a "${newTour.title}" (${formatDateDMY(newDepDate)}) conservando ${formatMXN(preservedPaid)} abonados.`
+      );
+      await onRefreshAll?.();
+    } catch (err) {
+      setErrorMsg(err?.message || 'No se pudo cambiar la reservación de viaje.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // ============================================================================
+  // INVITACIÓN AL GRUPO DE WHATSAPP (INDIVIDUAL + COLA RÁPIDA PARA TODOS)
+  // ============================================================================
+  const buildDefaultWaGroupMessage = ({ tourTitle, departureDate, departureTime, groupUrl }) => {
+    const dateTxt = departureDate ? formatDateDMY(departureDate) : '';
+    return [
+      `¡Hola! Te saludamos de ${BRAND_INFO.agencyName}.`,
+      `Ya está listo el grupo oficial de WhatsApp para nuestro viaje a *${tourTitle || 'tu destino'}*${dateTxt ? ` (${dateTxt})` : ''}${departureTime ? ` · Salida ${departureTime}` : ''}.`,
+      'Ahí compartiremos los detalles finales de abordaje, ubicación y avisos del viaje.',
+      '',
+      'Únete dando clic en este enlace:',
+      groupUrl || '[Pega aquí el enlace del grupo de WhatsApp]',
+    ].join('\n');
+  };
+
+  const openWaGroupModal = (presetTourId = '', presetDateId = '') => {
+    clearMessages();
+    const chosenTour =
+      (presetTourId && toursById[String(presetTourId)]) ||
+      activeToursList[0] ||
+      orderedTours[0] ||
+      null;
+    const datesForTour = chosenTour
+      ? tourDates.filter((d) => String(d.tour_id) === String(chosenTour.id))
+      : [];
+    const chosenDate =
+      (presetDateId && datesForTour.find((d) => String(d.id) === String(presetDateId))) ||
+      datesForTour.find((d) => d.is_active !== false) ||
+      datesForTour[0] ||
+      null;
+    const initUrl = String(chosenDate?.whatsapp_group_url || '').trim();
+
+    if (!waGroupModal) {
+      navHistory?.push('agency:waGroup', () => setWaGroupModal(null));
+    }
+    setWaGroupModal({
+      tourId: chosenTour ? String(chosenTour.id) : '',
+      dateId: chosenDate ? String(chosenDate.id) : '',
+      groupUrl: initUrl,
+      customMessage: buildDefaultWaGroupMessage({
+        tourTitle: chosenTour?.title || '',
+        departureDate: chosenDate?.departure_date || '',
+        departureTime: chosenDate?.departure_time || '',
+        groupUrl: initUrl,
+      }),
+      queueActive: false,
+      queueIds: [],
+      queueIdx: 0,
+      savingUrl: false,
+    });
+  };
+
+  const closeWaGroupModal = () => {
+    if (navHistory) {
+      navHistory.pop('agency:waGroup', () => setWaGroupModal(null));
+    } else {
+      setWaGroupModal(null);
+    }
+  };
+
+  const handleSaveWaGroupUrl = async () => {
+    if (!waGroupModal?.dateId) return;
+    clearMessages();
+    const cleanUrl = String(waGroupModal.groupUrl || '').trim();
+    setWaGroupModal((prev) => (prev ? { ...prev, savingUrl: true } : prev));
+    try {
+      const { error } = await supabase
+        .from('tour_dates')
+        .update({ whatsapp_group_url: cleanUrl })
+        .eq('id', waGroupModal.dateId);
+      if (error) throw error;
+
+      const tourObj = toursById[String(waGroupModal.tourId)] || null;
+      const dateObj = tourDates.find((d) => String(d.id) === String(waGroupModal.dateId)) || null;
+      setWaGroupModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              savingUrl: false,
+              customMessage: buildDefaultWaGroupMessage({
+                tourTitle: tourObj?.title || '',
+                departureDate: dateObj?.departure_date || '',
+                departureTime: dateObj?.departure_time || '',
+                groupUrl: cleanUrl,
+              }),
+            }
+          : prev
+      );
+      setFeedback(
+        cleanUrl
+          ? 'Enlace del grupo de WhatsApp guardado. Ya aparece también en "Consultar mi reservación" para los viajeros de esta salida.'
+          : 'Enlace del grupo eliminado de esta fecha.'
+      );
+      await onRefreshAll?.();
+    } catch (err) {
+      setWaGroupModal((prev) => (prev ? { ...prev, savingUrl: false } : prev));
+      setErrorMsg(
+        err?.message ||
+          'No se pudo guardar el enlace del grupo. Verifica haber ejecutado el SQL de actualización en Supabase.'
+      );
+    }
+  };
+
+  const sendWaGroupInviteToReservation = async (resObj, messageOverride = '') => {
+    if (!resObj) return false;
+    const phoneNum = formatWhatsAppPhone(resObj.phone);
+    if (!phoneNum) {
+      setErrorMsg(`${resObj.holder_name || 'Esta reservación'} no tiene número de WhatsApp registrado.`);
+      return false;
+    }
+
+    const linkedDateObj =
+      tourDates.find((d) => resObj.tour_date_id && String(d.id) === String(resObj.tour_date_id)) ||
+      tourDates.find(
+        (d) =>
+          String(d.tour_id) === String(resObj.tour_id) &&
+          String(d.departure_date || '').slice(0, 10) ===
+            String(resObj.departureDate || '').slice(0, 10)
+      ) ||
+      null;
+
+    const groupUrl = String(waGroupModal?.groupUrl || linkedDateObj?.whatsapp_group_url || '').trim();
+    if (!groupUrl) {
+      setErrorMsg('Primero pega y guarda el enlace del grupo de WhatsApp para esta fecha.');
+      return false;
+    }
+
+    const baseMsg =
+      messageOverride ||
+      buildDefaultWaGroupMessage({
+        tourTitle: resObj.tourTitle,
+        departureDate: resObj.departureDate,
+        departureTime: linkedDateObj?.departure_time || '',
+        groupUrl,
+      });
+    const personalizedMsg = resObj.holder_name
+      ? baseMsg.replace(/^¡Hola!/, `¡Hola ${resObj.holder_name}!`)
+      : baseMsg;
+
+    triggerClientNotification({
+      phone: resObj.phone,
+      email: '',
+      subject: '',
+      message: personalizedMsg,
+      channel: 'whatsapp',
+    });
+
+    try {
+      await supabase
+        .from('reservations')
+        .update({ wa_group_sent_at: new Date().toISOString() })
+        .eq('id', resObj.id);
+      await onRefreshAll?.();
+    } catch {
+      // ignore tracking error if column missing
+    }
+    return true;
   };
 
   const closeMobileDetail = () => {
@@ -1200,10 +1838,19 @@ export default function AgencyPanel({
 
       const isDeletedTour = !tour;
       const isInactiveOrDeletedTour = isDeletedTour || tour?.is_active === false;
+      const computedContactName = buildTripContactName({
+        holderName: res.holder_name,
+        tourKeyword: tour?.contact_keyword,
+        tourTitle: res.tour_title || tour?.title,
+        departureDate: res.selected_departure_date || res.departure_date,
+      });
+      const displayContactName = String(res.contact_name || '').trim() || computedContactName;
 
       return {
         ...res,
         tour,
+        computedContactName,
+        displayContactName,
         isDeletedTour,
         isInactiveOrDeletedTour,
         tourTitle: res.tour_title || tour?.title || 'Tour sin título',
@@ -1253,7 +1900,7 @@ export default function AgencyPanel({
   );
 
   const filteredAllReservations = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = normalizeSearchText(searchQuery);
     return enrichedReservations.filter((r) => {
       if (r.isAbandonedClipDraft && !showUnpaidCardDrafts) return false;
       if (hideArchivedInRes && r.isInactiveOrDeletedTour) return false;
@@ -1271,22 +1918,26 @@ export default function AgencyPanel({
       }
       if (!q) return true;
 
-      const haystack = [
-        r.folio,
-        r.holder_name,
-        r.curp,
-        r.phone,
-        r.email,
-        r.emergency_contact,
-        r.tourTitle,
-        r.departureDate,
-        formatDateDMY(r.departureDate),
-        r.attendeesText,
-        r.promo_code_used,
-      ]
-        .filter(Boolean)
-        .join(' ')
-        .toLowerCase();
+      const haystack = normalizeSearchText(
+        [
+          r.folio,
+          r.holder_name,
+          r.contact_name,
+          r.computedContactName,
+          r.curp,
+          r.phone,
+          r.email,
+          r.emergency_contact,
+          r.tourTitle,
+          r.departureDate,
+          formatDateDMY(r.departureDate),
+          r.attendeesText,
+          r.promo_code_used,
+          r.client_notes,
+        ]
+          .filter(Boolean)
+          .join(' ')
+      );
 
       return haystack.includes(q);
     });
@@ -1623,8 +2274,18 @@ export default function AgencyPanel({
           message: notifPayload.message,
         });
 
+        let contactSyncMsg = '';
+        if (String(res.phone || '').replace(/\D/g, '').length >= 10) {
+          const cRes = await syncContactForReservation(res.id, { silent: true });
+          if (cRes?.syncedToGoogle) {
+            contactSyncMsg = cRes.existed
+              ? ` Contacto Gmail existente: "${cRes.contactName}".`
+              : ` Contacto guardado en Gmail: "${cRes.contactName}".`;
+          }
+        }
+
         setFeedback(
-          `Comprobante aprobado por ${formatMXN(confirmedAmt)}. Nuevo total abonado: ${formatMXN(nextPaid)}.`
+          `Comprobante aprobado por ${formatMXN(confirmedAmt)}. Nuevo total abonado: ${formatMXN(nextPaid)}.${contactSyncMsg}`
         );
       } else {
         const { error: payErr } = await supabase
@@ -1844,6 +2505,7 @@ export default function AgencyPanel({
           return_date: '',
           return_time: prev.dates[0]?.return_time || '',
           total_seats: prev.dates[0]?.total_seats || '47',
+          whatsapp_group_url: '',
           is_active: true,
         },
       ],
@@ -1905,6 +2567,7 @@ export default function AgencyPanel({
         return_date: d.return_date || '',
         return_time: d.return_time || '',
         total_seats: String(d.total_seats ?? 47),
+        whatsapp_group_url: d.whatsapp_group_url || '',
         is_active: d.is_active !== false,
       }));
 
@@ -1912,6 +2575,7 @@ export default function AgencyPanel({
     setTourForm({
       id: tour.id,
       title: tour.title || '',
+      contact_keyword: tour.contact_keyword || '',
       description: tour.description || '',
       transport_type: tour.transport_type || 'Autobús',
       card_media_id: tour.card_media_id || '',
@@ -2082,6 +2746,7 @@ export default function AgencyPanel({
 
       const payload = {
         title: cleanTitle,
+        contact_keyword: String(tourForm.contact_keyword || '').trim().replace(/[^a-zA-Z0-9]/g, ''),
         description: tourForm.description.trim(),
         transport_type: String(tourForm.transport_type || 'Autobús').trim() || 'Autobús',
         normal_price: minNormalPkg.normal_price,
@@ -2140,6 +2805,7 @@ export default function AgencyPanel({
               return_date: dt.return_date || null,
               return_time: String(dt.return_time || '').trim(),
               total_seats: Math.max(0, Math.floor(Number(dt.total_seats) || 0)),
+              whatsapp_group_url: String(dt.whatsapp_group_url || '').trim(),
               is_active: dt.is_active !== false,
             })
             .eq('id', dt.id);
@@ -2156,6 +2822,7 @@ export default function AgencyPanel({
               return_date: dt.return_date || null,
               return_time: String(dt.return_time || '').trim(),
               total_seats: Math.max(0, Math.floor(Number(dt.total_seats) || 0)),
+              whatsapp_group_url: String(dt.whatsapp_group_url || '').trim(),
               is_active: dt.is_active !== false,
             }))
           );
@@ -3147,6 +3814,46 @@ export default function AgencyPanel({
             </button>
             <button
               type="button"
+              onClick={() => openTransferModal(res)}
+              className="rounded-lg border border-sky-300 bg-sky-50 px-3 py-1.5 text-xs font-bold text-sky-900 hover:bg-sky-100"
+              title="Transferir esta reservación y todo lo abonado a otro viaje o fecha"
+            >
+              ⇄ Cambiar de viaje
+            </button>
+            {res.phone && (() => {
+              const dtMatch =
+                tourDates.find((d) => res.tour_date_id && String(d.id) === String(res.tour_date_id)) ||
+                tourDates.find(
+                  (d) =>
+                    String(d.tour_id) === String(res.tour_id) &&
+                    String(d.departure_date || '').slice(0, 10) ===
+                      String(res.departureDate || '').slice(0, 10)
+                );
+              if (!String(dtMatch?.whatsapp_group_url || '').trim()) return null;
+              return (
+                <button
+                  type="button"
+                  onClick={() => sendWaGroupInviteToReservation(res)}
+                  className="rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-900 hover:bg-emerald-100"
+                  title="Enviar enlace del grupo de WhatsApp de este viaje solo a este titular"
+                >
+                  {res.wa_group_sent_at ? '✓ Reenviar grupo WA' : '💬 Invitar grupo WA'}
+                </button>
+              );
+            })()}
+            {res.phone && (
+              <button
+                type="button"
+                disabled={syncingContactId === res.id}
+                onClick={() => syncContactForReservation(res.id, { silent: false })}
+                className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                title="Guardar o verificar este titular en Google Contacts (Gmail de Tours Tehuacán)"
+              >
+                {syncingContactId === res.id ? 'Guardando contacto...' : '📇 Contacto Gmail'}
+              </button>
+            )}
+            <button
+              type="button"
               disabled={downloadingContractId === res.id}
               onClick={() => handleDownloadContractPdf(res)}
               className="rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 disabled:opacity-50"
@@ -3226,6 +3933,25 @@ export default function AgencyPanel({
               <span>
                 {res.room_summary || formatRoomArrangementSummary(res.room_arrangement)}
               </span>
+            </div>
+          )}
+          {res.displayContactName && (
+            <div className="sm:col-span-2 flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-slate-700">Nombre de contacto:</span>{' '}
+              <span className="rounded-md bg-slate-200/80 px-2 py-0.5 font-mono text-xs font-bold text-slate-900">
+                {res.displayContactName}
+              </span>
+              {res.wa_group_sent_at && (
+                <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
+                  ✓ Invitación grupo WA enviada
+                </span>
+              )}
+            </div>
+          )}
+          {String(res.client_notes || '').trim() && (
+            <div className="sm:col-span-2 rounded-xl border-2 border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950">
+              <p className="font-extrabold text-amber-900">💬 Nota / solicitud del cliente:</p>
+              <p className="mt-0.5 whitespace-pre-wrap">{res.client_notes}</p>
             </div>
           )}
           <div className="sm:col-span-2">
@@ -3753,14 +4479,38 @@ export default function AgencyPanel({
           {activeTab === 'all' && (
             <div className="grid gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:grid-cols-4">
               <div className="sm:col-span-2">
-                <label className="block text-xs font-bold uppercase tracking-wide text-slate-500">
-                  Buscador inteligente
-                </label>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="block text-xs font-bold uppercase tracking-wide text-slate-500">
+                    Buscador inteligente
+                  </label>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={openManualBookingModal}
+                      className="rounded-lg bg-blue-600 px-3 py-1 text-[11px] font-extrabold text-white shadow-sm hover:bg-blue-700"
+                    >
+                      + Nueva reservación
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openWaGroupModal(
+                          tourFilter !== 'ALL' && !String(tourFilter).startsWith('DELETED::')
+                            ? tourFilter
+                            : ''
+                        )
+                      }
+                      className="rounded-lg bg-emerald-600 px-3 py-1 text-[11px] font-extrabold text-white shadow-sm hover:bg-emerald-700"
+                    >
+                      💬 Invitar a grupo WA
+                    </button>
+                  </div>
+                </div>
                 <input
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Folio, titular, teléfono, correo, emergencia o asistentes..."
+                  placeholder="Folio, titular, nombre de contacto (ej. SixDic26), teléfono, correo o asistentes..."
                   className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm"
                 />
               </div>
@@ -3969,6 +4719,14 @@ export default function AgencyPanel({
                               Reserva nueva
                             </span>
                           )}
+                          {String(res.client_notes || '').trim() && (
+                            <span
+                              className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-900"
+                              title={`Nota del cliente: ${res.client_notes}`}
+                            >
+                              💬 Nota
+                            </span>
+                          )}
                           {res.pendingPayments.length > 0 && (
                             <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[11px] font-semibold text-blue-800">
                               {res.pendingPayments.length} comprobante(s) por validar
@@ -4013,7 +4771,7 @@ export default function AgencyPanel({
             <div>
               <h3 className="text-base font-bold text-slate-900">Tabla para Excel</h3>
               <p className="text-xs text-slate-500">
-                Usa el botón Copiar junto a Titular, Asientos o Abonado (en número limpio) para pasarlo a tu Excel, o abre la información completa.
+                Usa el botón Copiar junto a Titular, Asientos o Abonado (en número limpio) para pasarlo a tu Excel, o abre la información completa. El símbolo <span className="rounded bg-amber-100 px-1.5 py-0.5 font-bold text-amber-900">💬</span> indica que el cliente dejó una nota.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -4129,10 +4887,22 @@ export default function AgencyPanel({
                       </td>
 
                       <td className="px-3 py-2.5 align-middle">
-                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
                           <span className="font-semibold text-slate-900">
                             {r.holder_name || '—'}
                           </span>
+                          {String(r.client_notes || '').trim() && (
+                            <button
+                              type="button"
+                              onClick={() => openExcelDetail(r.id)}
+                              title={`Nota del cliente: ${r.client_notes}`}
+                              aria-label="Ver nota del cliente"
+                              className="rounded-full border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[11px] font-extrabold text-amber-900 hover:bg-amber-200"
+                              style={{ cursor: 'pointer', lineHeight: 1 }}
+                            >
+                              💬
+                            </button>
+                          )}
                           {renderCopyButton(r.holder_name || '', `holder-${r.id}`, 'Titular')}
                         </div>
                       </td>
@@ -4276,18 +5046,49 @@ export default function AgencyPanel({
 
             {/* 1. Datos básicos */}
             <div className="space-y-3">
-              <div>
-                <label className="block text-xs font-bold text-slate-700">
-                  Nombre del tour *
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder="Ej. Six Flags Christmas in the Park / Huatulco Todo Incluido"
-                  value={tourForm.title}
-                  onChange={(e) => setTourForm((p) => ({ ...p, title: e.target.value }))}
-                  className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
-                />
+              <div className="grid gap-3 sm:grid-cols-3">
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-bold text-slate-700">
+                    Nombre del tour *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="Ej. Six Flags Christmas in the Park / Huatulco Todo Incluido"
+                    value={tourForm.title}
+                    onChange={(e) => setTourForm((p) => ({ ...p, title: e.target.value }))}
+                    className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700">
+                    Palabra clave contacto
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={14}
+                    placeholder="Ej. Six, Ver, Hua, Yuri"
+                    value={tourForm.contact_keyword || ''}
+                    onChange={(e) =>
+                      setTourForm((p) => ({
+                        ...p,
+                        contact_keyword: e.target.value.replace(/[^a-zA-Z0-9]/g, ''),
+                      }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 font-mono text-sm font-bold"
+                  />
+                  <p className="mt-0.5 text-[10px] text-slate-500">
+                    Ej:{' '}
+                    <strong>
+                      {buildTripContactName({
+                        holderName: 'María de Jesús Herrera Rendón',
+                        tourKeyword: tourForm.contact_keyword,
+                        tourTitle: tourForm.title || 'Six Flags',
+                        departureDate: tourForm.dates[0]?.departure_date || '2026-12-19',
+                      })}
+                    </strong>
+                  </p>
+                </div>
               </div>
 
               <div>
@@ -4990,6 +5791,20 @@ export default function AgencyPanel({
                             className="mt-1 w-full rounded-xl border border-slate-300 px-2.5 py-1.5 text-xs font-bold"
                           />
                         </div>
+                        <div className="sm:col-span-2 lg:col-span-4">
+                          <label className="block text-[10px] font-bold uppercase text-emerald-700">
+                            Enlace del grupo de WhatsApp de esta salida (opcional)
+                          </label>
+                          <input
+                            type="url"
+                            placeholder="https://chat.whatsapp.com/... (al pegarlo se activa el botón en la reserva del cliente)"
+                            value={dt.whatsapp_group_url || ''}
+                            onChange={(e) =>
+                              handleDateRowChange(dateIdx, 'whatsapp_group_url', e.target.value)
+                            }
+                            className="mt-1 w-full rounded-xl border border-emerald-200 bg-emerald-50/30 px-2.5 py-1.5 text-xs"
+                          />
+                        </div>
                       </div>
                     </div>
                   );
@@ -5247,6 +6062,14 @@ export default function AgencyPanel({
                     </div>
 
                     <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-slate-100 pt-2">
+                      <button
+                        type="button"
+                        onClick={() => openWaGroupModal(t.id)}
+                        className="rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1 font-semibold text-emerald-800 hover:bg-emerald-100"
+                        title="Configurar enlace e invitar viajeros al grupo de WhatsApp"
+                      >
+                        💬 Grupo WA
+                      </button>
                       <button
                         type="button"
                         onClick={() => openViewingTour(t.id)}
@@ -6841,10 +7664,24 @@ export default function AgencyPanel({
               )}
             </div>
 
+            {String(excelDetailRes.client_notes || '').trim() && (
+              <div className="flex items-start justify-between gap-2 rounded-xl border-2 border-amber-300 bg-amber-50 p-3 text-xs">
+                <div className="min-w-0">
+                  <p className="font-extrabold text-amber-900">💬 Nota / solicitud del cliente</p>
+                  <p className="mt-0.5 whitespace-pre-wrap text-amber-950">{excelDetailRes.client_notes}</p>
+                </div>
+                {renderCopyButton(
+                  excelDetailRes.client_notes,
+                  `modal-${excelDetailRes.id}-client-notes`,
+                  'Nota del cliente'
+                )}
+              </div>
+            )}
+
             {excelDetailRes.agency_notes && (
-              <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-3 text-xs">
-                <p className="font-bold text-amber-900">Comentario privado de agencia</p>
-                <p className="mt-0.5 text-amber-950">{excelDetailRes.agency_notes}</p>
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs">
+                <p className="font-bold text-slate-800">Comentario privado de agencia</p>
+                <p className="mt-0.5 whitespace-pre-wrap text-slate-700">{excelDetailRes.agency_notes}</p>
               </div>
             )}
 
@@ -7602,7 +8439,36 @@ export default function AgencyPanel({
                 </div>
               </div>
 
-              {/* 6. Comentario privado */}
+              {/* 6. Nombre de contacto, nota del cliente y comentario privado */}
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700">
+                    Nombre de contacto en Gmail (para búsqueda)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Ej. María Herrera SixDic26"
+                    value={resEditModal.contact_name || ''}
+                    onChange={(e) =>
+                      setResEditModal((p) => ({ ...p, contact_name: e.target.value }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 font-mono text-xs font-semibold"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-amber-900">
+                    💬 Nota / solicitud del cliente
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={resEditModal.client_notes || ''}
+                    onChange={(e) =>
+                      setResEditModal((p) => ({ ...p, client_notes: e.target.value }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-amber-300 bg-amber-50/40 px-3 py-2 text-xs"
+                  />
+                </div>
+              </div>
               <div>
                 <label className="block text-xs font-bold text-slate-700">
                   Comentario privado de agencia
@@ -7634,6 +8500,1088 @@ export default function AgencyPanel({
                 </button>
               </div>
             </form>
+          </div>
+        );
+      })()}
+
+      {/* Modal: + Nueva reservación manual desde Agencia */}
+      {manualBookingModal && (() => {
+        const selTour = toursById[String(manualBookingModal.tour_id)] || null;
+        const datesOfSel = selTour
+          ? tourDates.filter((d) => String(d.tour_id) === String(selTour.id))
+          : [];
+        const selDate =
+          datesOfSel.find((d) => String(d.id) === String(manualBookingModal.tour_date_id)) || null;
+        const selCap = selDate ? getDateCapacityInfo(selDate, reservations) : null;
+        const selPkgs = selTour ? normalizeTourPackages(selTour) : [];
+        const liveSug = selTour
+          ? computeSuggestedTotalForModal({
+              tourId: selTour.id,
+              packageCounts: manualBookingModal.packageCounts,
+              paymentMethod: manualBookingModal.payment_method,
+            })
+          : { total: 0 };
+
+        const updateManualPkg = (pkgId, field, nextVal) => {
+          const safe = Math.max(0, Math.floor(Number(nextVal) || 0));
+          setManualBookingModal((prev) => {
+            if (!prev) return prev;
+            const nextCounts = {
+              ...(prev.packageCounts || {}),
+              [pkgId]: {
+                ...(prev.packageCounts?.[pkgId] || { adults: 0, children: 0 }),
+                [field]: safe,
+              },
+            };
+            const nextSug = computeSuggestedTotalForModal({
+              tourId: prev.tour_id,
+              packageCounts: nextCounts,
+              paymentMethod: prev.payment_method,
+            });
+            return {
+              ...prev,
+              packageCounts: nextCounts,
+              total_amount: String(nextSug.total || 0),
+            };
+          });
+        };
+
+        return (
+          <div
+            onClick={closeManualBookingModal}
+            style={{
+              position: 'fixed',
+              inset: 0,
+              zIndex: 89,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              backgroundColor: 'rgba(15, 23, 42, 0.72)',
+              padding: '16px',
+            }}
+          >
+            <form
+              onSubmit={handleSaveManualBooking}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-2xl space-y-4 rounded-2xl bg-white p-5 shadow-2xl sm:p-6"
+              style={{ maxHeight: '92vh', overflowY: 'auto' }}
+            >
+              <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-3">
+                <div>
+                  <span className="inline-block rounded-full bg-blue-100 px-2.5 py-0.5 text-[10px] font-extrabold text-blue-800">
+                    Alta rápida de agencia
+                  </span>
+                  <h3 className="mt-1 text-lg font-black text-slate-900">
+                    + Nueva reservación manual
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Ideal para clientes de confianza: puedes apartar incluso con $0 abonado y dejar teléfono/correo opcionales. Si ingresas WhatsApp, se sincroniza con Google Contacts al guardar.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={closeManualBookingModal}
+                  className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white"
+                >
+                  Cerrar
+                </button>
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700">Tour *</label>
+                  <select
+                    required
+                    value={manualBookingModal.tour_id}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      const tObj = toursById[String(nextId)] || null;
+                      const dList = tObj
+                        ? tourDates.filter((d) => String(d.tour_id) === String(tObj.id))
+                        : [];
+                      const firstDate = dList.find((d) => d.is_active !== false) || dList[0] || null;
+                      const pkgs = tObj ? normalizeTourPackages(tObj) : [];
+                      const counts = {};
+                      pkgs.forEach((p, idx) => {
+                        counts[p.id] = { adults: idx === 0 ? 1 : 0, children: 0 };
+                      });
+                      const nextSug = tObj
+                        ? computeSuggestedTotalForModal({
+                            tourId: tObj.id,
+                            packageCounts: counts,
+                            paymentMethod: manualBookingModal.payment_method,
+                          })
+                        : { total: 0 };
+                      setManualBookingModal((p) => ({
+                        ...p,
+                        tour_id: nextId,
+                        tour_date_id: firstDate ? String(firstDate.id) : '',
+                        packageCounts: counts,
+                        total_amount: String(nextSug.total || 0),
+                      }));
+                    }}
+                    className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold"
+                  >
+                    <option value="">Selecciona un tour...</option>
+                    {orderedTours.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.title}{t.is_active === false ? ' (Archivado)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700">
+                    Fecha de salida *
+                  </label>
+                  <select
+                    required
+                    value={manualBookingModal.tour_date_id}
+                    onChange={(e) =>
+                      setManualBookingModal((p) => ({ ...p, tour_date_id: e.target.value }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold"
+                  >
+                    <option value="">Selecciona una fecha...</option>
+                    {datesOfSel.map((d) => {
+                      const cap = getDateCapacityInfo(d, reservations);
+                      return (
+                        <option key={d.id} value={d.id}>
+                          {formatDateDMY(d.departure_date)}
+                          {d.departure_time ? ` · ${d.departure_time}` : ''}
+                          {cap.hasLimit ? ` (Disp: ${cap.availableSeats}/${cap.totalSeats})` : ''}
+                        </option>
+                      );
+                    })}
+                  </select>
+                  {selCap?.hasLimit && (
+                    <p className="mt-0.5 text-[10px] font-semibold text-slate-500">
+                      Lugares disponibles: <strong>{selCap.availableSeats}</strong> de {selCap.totalSeats}
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              {/* Lugares por paquete */}
+              {selPkgs.length > 0 && (
+                <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-[11px] font-extrabold uppercase tracking-wide text-slate-600">
+                      Lugares y paquetes
+                    </p>
+                    <select
+                      value={manualBookingModal.payment_method}
+                      onChange={(e) => {
+                        const nextPm = e.target.value;
+                        const nextSug = computeSuggestedTotalForModal({
+                          tourId: manualBookingModal.tour_id,
+                          packageCounts: manualBookingModal.packageCounts,
+                          paymentMethod: nextPm,
+                        });
+                        setManualBookingModal((p) => ({
+                          ...p,
+                          payment_method: nextPm,
+                          total_amount: String(nextSug.total || 0),
+                        }));
+                      }}
+                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-bold"
+                    >
+                      <option value="cash">Efectivo / Transferencia</option>
+                      <option value="card">Tarjeta (3 MSI)</option>
+                    </select>
+                  </div>
+
+                  {selPkgs.map((pkg) => {
+                    const c = manualBookingModal.packageCounts?.[pkg.id] || { adults: 0, children: 0 };
+                    return (
+                      <div
+                        key={pkg.id}
+                        className="grid items-center gap-2 rounded-xl border border-slate-200 bg-white p-2.5 text-xs sm:grid-cols-3"
+                      >
+                        <div className="font-bold text-slate-800">{pkg.name}</div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-600">Adultos:</span>
+                          <input
+                            type="number"
+                            min="0"
+                            value={c.adults}
+                            onChange={(e) => updateManualPkg(pkg.id, 'adults', e.target.value)}
+                            className="w-20 rounded-lg border border-slate-300 px-2 py-1 text-center font-bold"
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-600">Niños (≤10):</span>
+                          <input
+                            type="number"
+                            min="0"
+                            value={c.children}
+                            onChange={(e) => updateManualPkg(pkg.id, 'children', e.target.value)}
+                            className="w-20 rounded-lg border border-slate-300 px-2 py-1 text-center font-bold"
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  <div className="flex items-center justify-between gap-2 pt-1 text-xs">
+                    <span className="font-semibold text-slate-600">Niños en piernas (opcional):</span>
+                    <input
+                      type="number"
+                      min="0"
+                      value={manualBookingModal.lap_infants}
+                      onChange={(e) =>
+                        setManualBookingModal((p) => ({ ...p, lap_infants: e.target.value }))
+                      }
+                      className="w-20 rounded-lg border border-slate-300 bg-white px-2 py-1 text-center font-bold"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* Titular y contacto */}
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="sm:col-span-2">
+                  <label className="block text-[11px] font-bold text-slate-700">
+                    Nombre completo del titular *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="Ej. María de Jesús Herrera Rendón"
+                    value={manualBookingModal.holder_name}
+                    onChange={(e) =>
+                      setManualBookingModal((p) => ({ ...p, holder_name: e.target.value }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-xs font-semibold"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700">
+                    WhatsApp / Teléfono (opcional)
+                  </label>
+                  <input
+                    type="tel"
+                    placeholder="10 dígitos (ej. 2381234567)"
+                    value={manualBookingModal.phone}
+                    onChange={(e) =>
+                      setManualBookingModal((p) => ({ ...p, phone: e.target.value }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700">
+                    Correo electrónico (opcional)
+                  </label>
+                  <input
+                    type="email"
+                    placeholder="correo@ejemplo.com"
+                    value={manualBookingModal.email}
+                    onChange={(e) =>
+                      setManualBookingModal((p) => ({ ...p, email: e.target.value }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-[11px] font-bold text-slate-700">
+                    Nombres de asistentes (opcional · separados por coma o salto de línea)
+                  </label>
+                  <textarea
+                    rows={2}
+                    placeholder="Si lo dejas vacío se registrará el nombre del titular."
+                    value={manualBookingModal.attendees_text}
+                    onChange={(e) =>
+                      setManualBookingModal((p) => ({ ...p, attendees_text: e.target.value }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                  />
+                </div>
+              </div>
+
+              {/* Montos */}
+              <div className="grid gap-3 rounded-xl border border-blue-200 bg-blue-50/40 p-3.5 sm:grid-cols-2">
+                <div>
+                  <div className="flex items-center justify-between gap-1">
+                    <label className="block text-[11px] font-bold text-slate-700">
+                      Total de reservación ($) *
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setManualBookingModal((p) => ({
+                          ...p,
+                          total_amount: String(liveSug.total || 0),
+                        }))
+                      }
+                      className="text-[10px] font-bold text-blue-700 underline"
+                    >
+                      Sugerido: {formatMXN(liveSug.total)}
+                    </button>
+                  </div>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    required
+                    value={manualBookingModal.total_amount}
+                    onChange={(e) =>
+                      setManualBookingModal((p) => ({ ...p, total_amount: e.target.value }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-blue-300 bg-white px-3 py-2 text-sm font-black text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-emerald-800">
+                    Abono inicial ya recibido ($) (puede ser $0)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={manualBookingModal.total_paid}
+                    onChange={(e) =>
+                      setManualBookingModal((p) => ({ ...p, total_paid: e.target.value }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-emerald-300 bg-white px-3 py-2 text-sm font-black text-emerald-800"
+                  />
+                </div>
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-[11px] font-bold text-amber-900">
+                    💬 Nota del cliente (opcional)
+                  </label>
+                  <textarea
+                    rows={2}
+                    placeholder="Ej. Lugares de enmedio, viaja junto con..."
+                    value={manualBookingModal.client_notes}
+                    onChange={(e) =>
+                      setManualBookingModal((p) => ({ ...p, client_notes: e.target.value }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-amber-300 bg-amber-50/40 px-3 py-2 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700">
+                    Comentario privado de agencia (opcional)
+                  </label>
+                  <textarea
+                    rows={2}
+                    placeholder="Ej. Cliente de confianza, liquida el viernes..."
+                    value={manualBookingModal.agency_notes}
+                    onChange={(e) =>
+                      setManualBookingModal((p) => ({ ...p, agency_notes: e.target.value }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2 border-t border-slate-100 pt-3">
+                <button
+                  type="button"
+                  onClick={closeManualBookingModal}
+                  className="rounded-xl border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="rounded-xl bg-blue-600 px-5 py-2 text-xs font-extrabold text-white hover:bg-blue-700 disabled:opacity-50"
+                >
+                  {busy ? 'Registrando...' : 'Guardar reservación manual'}
+                </button>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
+
+      {/* Modal: ⇄ Cambiar reservación de un viaje a otro (conserva saldo abonado) */}
+      {transferModal?.res && (() => {
+        const orig = transferModal.res;
+        const targetTour = toursById[String(transferModal.tour_id)] || null;
+        const datesOfTarget = targetTour
+          ? tourDates.filter((d) => String(d.tour_id) === String(targetTour.id))
+          : [];
+        const targetPkgs = targetTour ? normalizeTourPackages(targetTour) : [];
+        const liveSug = targetTour
+          ? computeSuggestedTotalForModal({
+              tourId: targetTour.id,
+              packageCounts: transferModal.packageCounts,
+              paymentMethod: transferModal.payment_method,
+            })
+          : { total: 0 };
+        const nextTotalNum = Math.max(0, Number(transferModal.total_amount) || 0);
+        const keptPaid = Math.max(0, Number(orig.effectivePaid) || 0);
+        const nextRem = Math.max(0, nextTotalNum - keptPaid);
+        const nextCred = Math.max(0, keptPaid - nextTotalNum);
+
+        const updateTransferPkg = (pkgId, field, nextVal) => {
+          const safe = Math.max(0, Math.floor(Number(nextVal) || 0));
+          setTransferModal((prev) => {
+            if (!prev) return prev;
+            const nextCounts = {
+              ...(prev.packageCounts || {}),
+              [pkgId]: {
+                ...(prev.packageCounts?.[pkgId] || { adults: 0, children: 0 }),
+                [field]: safe,
+              },
+            };
+            const nextSug = computeSuggestedTotalForModal({
+              tourId: prev.tour_id,
+              packageCounts: nextCounts,
+              paymentMethod: prev.payment_method,
+            });
+            return {
+              ...prev,
+              packageCounts: nextCounts,
+              total_amount: String(nextSug.total || 0),
+            };
+          });
+        };
+
+        return (
+          <div
+            onClick={closeTransferModal}
+            style={{
+              position: 'fixed',
+              inset: 0,
+              zIndex: 89,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              backgroundColor: 'rgba(15, 23, 42, 0.72)',
+              padding: '16px',
+            }}
+          >
+            <form
+              onSubmit={handleConfirmTransfer}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-2xl space-y-4 rounded-2xl bg-white p-5 shadow-2xl sm:p-6"
+              style={{ maxHeight: '92vh', overflowY: 'auto' }}
+            >
+              <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-3">
+                <div>
+                  <span className="inline-block rounded-full bg-sky-100 px-2.5 py-0.5 text-[10px] font-extrabold text-sky-900">
+                    Transferir saldo a otro viaje
+                  </span>
+                  <h3 className="mt-1 text-lg font-black text-slate-900">
+                    ⇄ Cambiar de viaje · {orig.folio}
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Libera los lugares del viaje anterior, asigna el nuevo viaje y conserva íntegro todo lo que el cliente ya abonó.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={closeTransferModal}
+                  className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white"
+                >
+                  Cerrar
+                </button>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs space-y-1">
+                <p className="font-bold text-slate-500 uppercase text-[10px]">Viaje actual</p>
+                <p className="font-bold text-slate-900">
+                  {orig.holder_name} · {orig.tourTitle} ({formatDateDMY(orig.departureDate) || 'Sin fecha'})
+                </p>
+                <p className="text-slate-700">
+                  Asientos actuales: <strong>{orig.totalSeats}</strong> · Total anterior: {formatMXN(orig.finalTotal)} ·{' '}
+                  <strong className="text-emerald-700">Abonado que se conserva: {formatMXN(keptPaid)}</strong>
+                </p>
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700">
+                    Nuevo viaje destino *
+                  </label>
+                  <select
+                    required
+                    value={transferModal.tour_id}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      const tObj = toursById[String(nextId)] || null;
+                      const dList = tObj
+                        ? tourDates.filter((d) => String(d.tour_id) === String(tObj.id))
+                        : [];
+                      const firstDate = dList.find((d) => d.is_active !== false) || dList[0] || null;
+                      const pkgs = tObj ? normalizeTourPackages(tObj) : [];
+                      const counts = {};
+                      pkgs.forEach((p, idx) => {
+                        counts[p.id] = {
+                          adults: idx === 0 ? Math.max(0, Number(orig.adult_seats ?? orig.totalSeats ?? 1)) : 0,
+                          children: idx === 0 ? Math.max(0, Number(orig.child_seats) || 0) : 0,
+                        };
+                      });
+                      const nextSug = tObj
+                        ? computeSuggestedTotalForModal({
+                            tourId: tObj.id,
+                            packageCounts: counts,
+                            paymentMethod: transferModal.payment_method,
+                          })
+                        : { total: 0 };
+                      setTransferModal((p) => ({
+                        ...p,
+                        tour_id: nextId,
+                        tour_date_id: firstDate ? String(firstDate.id) : '',
+                        packageCounts: counts,
+                        total_amount: String(nextSug.total || 0),
+                      }));
+                    }}
+                    className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold"
+                  >
+                    <option value="">Selecciona el nuevo viaje...</option>
+                    {orderedTours.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.title}{t.is_active === false ? ' (Archivado)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700">
+                    Nueva fecha de salida *
+                  </label>
+                  <select
+                    required
+                    value={transferModal.tour_date_id}
+                    onChange={(e) =>
+                      setTransferModal((p) => ({ ...p, tour_date_id: e.target.value }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold"
+                  >
+                    <option value="">Selecciona fecha...</option>
+                    {datesOfTarget.map((d) => {
+                      const cap = getDateCapacityInfo(d, reservations);
+                      return (
+                        <option key={d.id} value={d.id}>
+                          {formatDateDMY(d.departure_date)}
+                          {d.departure_time ? ` · ${d.departure_time}` : ''}
+                          {cap.hasLimit ? ` (Disp: ${cap.availableSeats}/${cap.totalSeats})` : ''}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+              </div>
+
+              {targetPkgs.length > 0 && (
+                <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-[11px] font-extrabold uppercase tracking-wide text-slate-600">
+                      Lugares en el nuevo viaje
+                    </p>
+                    <select
+                      value={transferModal.payment_method}
+                      onChange={(e) => {
+                        const nextPm = e.target.value;
+                        const nextSug = computeSuggestedTotalForModal({
+                          tourId: transferModal.tour_id,
+                          packageCounts: transferModal.packageCounts,
+                          paymentMethod: nextPm,
+                        });
+                        setTransferModal((p) => ({
+                          ...p,
+                          payment_method: nextPm,
+                          total_amount: String(nextSug.total || 0),
+                        }));
+                      }}
+                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-bold"
+                    >
+                      <option value="cash">Efectivo / Transferencia</option>
+                      <option value="card">Tarjeta (3 MSI)</option>
+                    </select>
+                  </div>
+                  {targetPkgs.map((pkg) => {
+                    const c = transferModal.packageCounts?.[pkg.id] || { adults: 0, children: 0 };
+                    return (
+                      <div
+                        key={pkg.id}
+                        className="grid items-center gap-2 rounded-xl border border-slate-200 bg-white p-2.5 text-xs sm:grid-cols-3"
+                      >
+                        <div className="font-bold text-slate-800">{pkg.name}</div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-600">Adultos:</span>
+                          <input
+                            type="number"
+                            min="0"
+                            value={c.adults}
+                            onChange={(e) => updateTransferPkg(pkg.id, 'adults', e.target.value)}
+                            className="w-20 rounded-lg border border-slate-300 px-2 py-1 text-center font-bold"
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-600">Niños (≤10):</span>
+                          <input
+                            type="number"
+                            min="0"
+                            value={c.children}
+                            onChange={(e) => updateTransferPkg(pkg.id, 'children', e.target.value)}
+                            className="w-20 rounded-lg border border-slate-300 px-2 py-1 text-center font-bold"
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="space-y-2 rounded-xl border border-sky-200 bg-sky-50/50 p-3.5 text-xs">
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <div className="flex items-center justify-between">
+                      <label className="font-bold text-slate-700">Nuevo total del viaje ($) *</label>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setTransferModal((p) => ({
+                            ...p,
+                            total_amount: String(liveSug.total || 0),
+                          }))
+                        }
+                        className="text-[10px] font-bold text-blue-700 underline"
+                      >
+                        Tarifa sugerida: {formatMXN(liveSug.total)}
+                      </button>
+                    </div>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      required
+                      value={transferModal.total_amount}
+                      onChange={(e) =>
+                        setTransferModal((p) => ({ ...p, total_amount: e.target.value }))
+                      }
+                      className="mt-1 w-full rounded-xl border border-sky-300 bg-white px-3 py-2 text-sm font-black text-slate-900"
+                    />
+                  </div>
+                  <div className="flex flex-col justify-center space-y-1 rounded-xl bg-white p-3 border border-slate-200">
+                    <div className="flex justify-between">
+                      <span>Abonado transferido:</span>
+                      <strong className="text-emerald-700">{formatMXN(keptPaid)}</strong>
+                    </div>
+                    {nextCred > 0 ? (
+                      <div className="flex justify-between font-bold text-sky-700">
+                        <span>Saldo a favor:</span>
+                        <span>{formatMXN(nextCred)}</span>
+                      </div>
+                    ) : (
+                      <div className="flex justify-between font-bold text-amber-800">
+                        <span>Nuevo saldo pendiente:</span>
+                        <span>{formatMXN(nextRem)}</span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <input
+                  type="text"
+                  placeholder="Motivo del cambio (opcional, se guarda en tus notas privadas)..."
+                  value={transferModal.note_reason}
+                  onChange={(e) =>
+                    setTransferModal((p) => ({ ...p, note_reason: e.target.value }))
+                  }
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                />
+                <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(transferModal.reset_wa_group_sent)}
+                    onChange={(e) =>
+                      setTransferModal((p) => ({ ...p, reset_wa_group_sent: e.target.checked }))
+                    }
+                  />
+                  <span>Reiniciar palomita de invitación al grupo WA (para invitarlo al nuevo grupo)</span>
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2 border-t border-slate-100 pt-3">
+                <button
+                  type="button"
+                  onClick={closeTransferModal}
+                  className="rounded-xl border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="rounded-xl bg-sky-600 px-5 py-2 text-xs font-extrabold text-white hover:bg-sky-700 disabled:opacity-50"
+                >
+                  {busy ? 'Cambiando viaje...' : 'Confirmar cambio de viaje'}
+                </button>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
+
+      {/* Modal: 💬 Grupo de WhatsApp del viaje (1 por 1 o envío rápido consecutivo a todos) */}
+      {waGroupModal && (() => {
+        const gTour = toursById[String(waGroupModal.tourId)] || null;
+        const gDates = gTour
+          ? tourDates.filter((d) => String(d.tour_id) === String(gTour.id))
+          : [];
+        const gDate = gDates.find((d) => String(d.id) === String(waGroupModal.dateId)) || null;
+        const targetDateISO = String(gDate?.departure_date || '').slice(0, 10);
+
+        const groupReservations = enrichedReservations.filter((r) => {
+          if (r.isAbandonedClipDraft) return false;
+          const st = normalizeStatus(r.status);
+          if (st === 'cancelada' || st === 'cancelled' || st === 'rechazada') return false;
+          if (gDate?.id && r.tour_date_id) {
+            return String(r.tour_date_id) === String(gDate.id);
+          }
+          if (gTour?.id && String(r.tour_id) === String(gTour.id)) {
+            if (!targetDateISO) return true;
+            return String(r.departureDate || '').slice(0, 10) === targetDateISO;
+          }
+          return false;
+        });
+
+        const withPhoneList = groupReservations.filter((r) => Boolean(formatWhatsAppPhone(r.phone)));
+        const pendingInviteList = withPhoneList.filter((r) => !r.wa_group_sent_at);
+        const sentInviteCount = withPhoneList.length - pendingInviteList.length;
+
+        const currentQueueRes =
+          waGroupModal.queueActive && waGroupModal.queueIds[waGroupModal.queueIdx]
+            ? groupReservations.find(
+                (r) => String(r.id) === String(waGroupModal.queueIds[waGroupModal.queueIdx])
+              ) || null
+            : null;
+
+        const handleStartQueue = (onlyPending = true) => {
+          const list = onlyPending ? pendingInviteList : withPhoneList;
+          if (!String(waGroupModal.groupUrl || '').trim()) {
+            setErrorMsg('Pega y guarda el enlace del grupo de WhatsApp antes de iniciar los envíos.');
+            return;
+          }
+          if (list.length === 0) {
+            setFeedback('Todos los titulares con teléfono ya recibieron su invitación.');
+            return;
+          }
+          setWaGroupModal((p) => ({
+            ...p,
+            queueActive: true,
+            queueIds: list.map((r) => r.id),
+            queueIdx: 0,
+          }));
+        };
+
+        const handleQueueSendCurrent = async () => {
+          if (!currentQueueRes) return;
+          await sendWaGroupInviteToReservation(currentQueueRes, waGroupModal.customMessage);
+          setWaGroupModal((p) => {
+            if (!p) return p;
+            const nextIdx = p.queueIdx + 1;
+            if (nextIdx >= p.queueIds.length) {
+              return { ...p, queueActive: false, queueIds: [], queueIdx: 0 };
+            }
+            return { ...p, queueIdx: nextIdx };
+          });
+        };
+
+        const handleQueueSkipCurrent = () => {
+          setWaGroupModal((p) => {
+            if (!p) return p;
+            const nextIdx = p.queueIdx + 1;
+            if (nextIdx >= p.queueIds.length) {
+              return { ...p, queueActive: false, queueIds: [], queueIdx: 0 };
+            }
+            return { ...p, queueIdx: nextIdx };
+          });
+        };
+
+        return (
+          <div
+            onClick={closeWaGroupModal}
+            style={{
+              position: 'fixed',
+              inset: 0,
+              zIndex: 89,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              backgroundColor: 'rgba(15, 23, 42, 0.72)',
+              padding: '16px',
+            }}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-3xl space-y-4 rounded-2xl bg-white p-5 shadow-2xl sm:p-6"
+              style={{ maxHeight: '92vh', overflowY: 'auto' }}
+            >
+              <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-3">
+                <div>
+                  <span className="inline-block rounded-full bg-emerald-100 px-2.5 py-0.5 text-[10px] font-extrabold text-emerald-900">
+                    Invitación al grupo de WhatsApp
+                  </span>
+                  <h3 className="mt-1 text-lg font-black text-slate-900">
+                    💬 Grupo de WhatsApp por viaje y fecha
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Pega el enlace de invitación una vez: se activará automáticamente en "Consultar mi reservación" y podrás enviarlo aquí a todos en fila rápida o uno por uno.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={closeWaGroupModal}
+                  className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white"
+                >
+                  Cerrar
+                </button>
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700">Tour</label>
+                  <select
+                    value={waGroupModal.tourId}
+                    onChange={(e) => {
+                      const nextTId = e.target.value;
+                      const tObj = toursById[String(nextTId)] || null;
+                      const dList = tObj
+                        ? tourDates.filter((d) => String(d.tour_id) === String(tObj.id))
+                        : [];
+                      const firstD = dList.find((d) => d.is_active !== false) || dList[0] || null;
+                      const nextUrl = String(firstD?.whatsapp_group_url || '').trim();
+                      setWaGroupModal((p) => ({
+                        ...p,
+                        tourId: nextTId,
+                        dateId: firstD ? String(firstD.id) : '',
+                        groupUrl: nextUrl,
+                        customMessage: buildDefaultWaGroupMessage({
+                          tourTitle: tObj?.title || '',
+                          departureDate: firstD?.departure_date || '',
+                          departureTime: firstD?.departure_time || '',
+                          groupUrl: nextUrl,
+                        }),
+                        queueActive: false,
+                        queueIds: [],
+                        queueIdx: 0,
+                      }));
+                    }}
+                    className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold"
+                  >
+                    {orderedTours.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.title}{t.is_active === false ? ' (Archivado)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700">Fecha de salida</label>
+                  <select
+                    value={waGroupModal.dateId}
+                    onChange={(e) => {
+                      const nextDId = e.target.value;
+                      const dObj = gDates.find((d) => String(d.id) === String(nextDId)) || null;
+                      const nextUrl = String(dObj?.whatsapp_group_url || '').trim();
+                      setWaGroupModal((p) => ({
+                        ...p,
+                        dateId: nextDId,
+                        groupUrl: nextUrl,
+                        customMessage: buildDefaultWaGroupMessage({
+                          tourTitle: gTour?.title || '',
+                          departureDate: dObj?.departure_date || '',
+                          departureTime: dObj?.departure_time || '',
+                          groupUrl: nextUrl,
+                        }),
+                        queueActive: false,
+                        queueIds: [],
+                        queueIdx: 0,
+                      }));
+                    }}
+                    className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold"
+                  >
+                    {gDates.length === 0 && <option value="">Sin fechas configuradas</option>}
+                    {gDates.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {formatDateDMY(d.departure_date)}
+                        {d.departure_time ? ` · ${d.departure_time}` : ''}
+                        {d.whatsapp_group_url ? ' · ✓ Link listo' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {/* Enlace del grupo */}
+              <div className="space-y-2 rounded-xl border border-emerald-200 bg-emerald-50/50 p-3.5">
+                <label className="block text-[11px] font-extrabold text-emerald-950">
+                  Enlace de invitación del grupo de WhatsApp
+                </label>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    type="url"
+                    placeholder="https://chat.whatsapp.com/..."
+                    value={waGroupModal.groupUrl}
+                    onChange={(e) =>
+                      setWaGroupModal((p) => ({ ...p, groupUrl: e.target.value }))
+                    }
+                    className="min-w-[220px] flex-1 rounded-xl border border-emerald-300 bg-white px-3 py-2 text-xs"
+                  />
+                  <button
+                    type="button"
+                    disabled={waGroupModal.savingUrl || !waGroupModal.dateId}
+                    onClick={handleSaveWaGroupUrl}
+                    className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-extrabold text-white hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    {waGroupModal.savingUrl ? 'Guardando...' : 'Guardar enlace'}
+                  </button>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700">
+                    Mensaje de invitación (se personaliza con el nombre de cada titular)
+                  </label>
+                  <textarea
+                    rows={4}
+                    value={waGroupModal.customMessage}
+                    onChange={(e) =>
+                      setWaGroupModal((p) => ({ ...p, customMessage: e.target.value }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
+                  />
+                </div>
+              </div>
+
+              {/* Barra de cola rápida consecutiva */}
+              {waGroupModal.queueActive && currentQueueRes ? (
+                <div className="space-y-2.5 rounded-2xl border-2 border-emerald-500 bg-emerald-50 p-4 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="rounded-full bg-emerald-600 px-2.5 py-0.5 text-[11px] font-extrabold text-white">
+                      Envío rápido {waGroupModal.queueIdx + 1} de {waGroupModal.queueIds.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setWaGroupModal((p) => ({ ...p, queueActive: false, queueIds: [], queueIdx: 0 }))
+                      }
+                      className="text-[11px] font-bold text-slate-600 underline"
+                    >
+                      Detener cola
+                    </button>
+                  </div>
+                  <p className="text-sm font-black text-slate-900">
+                    Siguiente: {currentQueueRes.holder_name} · <span className="font-mono">{currentQueueRes.phone}</span> ({currentQueueRes.totalSeats} asiento(s))
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={handleQueueSendCurrent}
+                      className="rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-extrabold text-white shadow-sm hover:bg-emerald-700"
+                    >
+                      Abrir WhatsApp y pasar al siguiente →
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleQueueSkipCurrent}
+                      className="rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                    >
+                      Saltar
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs">
+                  <span className="text-slate-700">
+                    Titulares con WhatsApp: <strong>{withPhoneList.length}</strong> · Enviados:{' '}
+                    <strong className="text-emerald-700">{sentInviteCount}</strong> · Pendientes:{' '}
+                    <strong className="text-amber-700">{pendingInviteList.length}</strong>
+                  </span>
+                  <div className="flex flex-wrap gap-2">
+                    {pendingInviteList.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => handleStartQueue(true)}
+                        className="rounded-xl bg-emerald-600 px-3.5 py-1.5 text-xs font-extrabold text-white hover:bg-emerald-700"
+                      >
+                        🚀 Enviar a todos los pendientes ({pendingInviteList.length})
+                      </button>
+                    )}
+                    {withPhoneList.length > 0 && pendingInviteList.length === 0 && (
+                      <button
+                        type="button"
+                        onClick={() => handleStartQueue(false)}
+                        className="rounded-xl border border-emerald-300 bg-white px-3.5 py-1.5 text-xs font-bold text-emerald-800 hover:bg-emerald-50"
+                      >
+                        Reenviar a todos ({withPhoneList.length})
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Lista individual */}
+              <div className="space-y-2">
+                {groupReservations.length === 0 ? (
+                  <p className="rounded-xl border border-dashed border-slate-200 p-4 text-center text-xs text-slate-500">
+                    No hay reservaciones activas registradas para esta fecha.
+                  </p>
+                ) : (
+                  groupReservations.map((r) => {
+                    const hasPh = Boolean(formatWhatsAppPhone(r.phone));
+                    const isSent = Boolean(r.wa_group_sent_at);
+                    return (
+                      <div
+                        key={r.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono text-[11px] font-bold text-slate-500">
+                              {r.folio}
+                            </span>
+                            <span className="font-bold text-slate-900">{r.holder_name}</span>
+                            <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-600">
+                              {r.totalSeats} lugar(es)
+                            </span>
+                            {isSent && (
+                              <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                                ✓ Enviado
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-slate-500">
+                            {hasPh ? `WhatsApp: ${r.phone}` : 'Sin teléfono registrado'}
+                            {r.displayContactName ? ` · Contacto: ${r.displayContactName}` : ''}
+                          </p>
+                        </div>
+                        {hasPh && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              sendWaGroupInviteToReservation(r, waGroupModal.customMessage)
+                            }
+                            className={`rounded-lg px-3 py-1.5 text-[11px] font-bold transition ${
+                              isSent
+                                ? 'border border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                                : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                            }`}
+                          >
+                            {isSent ? 'Reenviar' : 'Enviar invitación'}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
           </div>
         );
       })()}

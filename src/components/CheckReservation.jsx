@@ -2492,7 +2492,44 @@ export default function CheckReservation({
                     linkedDate?.departure_place ||
                     'Parque Juárez (frente a Woolworth)'}
                 </p>
+                {String(selectedReservation.client_notes || '').trim() && (
+                  <div className="mt-2 rounded-2xl border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-xs text-amber-950">
+                    <strong className="text-amber-900">Tu nota para la agencia:</strong>{' '}
+                    <span>{selectedReservation.client_notes}</span>
+                  </div>
+                )}
               </div>
+
+              {(() => {
+                const groupUrl = String(linkedDate?.whatsapp_group_url || '').trim();
+                const stLower = String(selectedReservation.status || '').trim().toLowerCase();
+                const isEligibleForGroup =
+                  Boolean(groupUrl) &&
+                  !tripConcluded &&
+                  stLower !== 'cancelada' &&
+                  stLower !== 'cancelled' &&
+                  stLower !== 'rechazada' &&
+                  !(stLower === 'pendiente_pago_tarjeta' && effectivePaid <= 0);
+                if (!isEligibleForGroup) return null;
+                return (
+                  <div className="rounded-2xl border-2 border-emerald-300 bg-emerald-50/80 p-4 space-y-2">
+                    <p className="text-xs font-black text-emerald-950">
+                      💬 Grupo de WhatsApp del viaje ya disponible
+                    </p>
+                    <p className="text-[11px] text-emerald-900">
+                      Únete al grupo oficial de tu salida para recibir avisos de abordaje, ubicación en vivo y recomendaciones del viaje.
+                    </p>
+                    <a
+                      href={groupUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-extrabold text-white shadow-sm transition hover:bg-emerald-700"
+                    >
+                      Unirme al grupo de WhatsApp →
+                    </a>
+                  </div>
+                );
+              })()}
 
               {!tripConcluded && remainingAmount > 0 && (
                 <div className="border-t border-slate-100 pt-3">

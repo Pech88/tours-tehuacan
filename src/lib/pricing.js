@@ -1202,3 +1202,89 @@ export function validatePromoCode({
     remainingSeats,
   };
 }
+
+
+// ============================================================================
+// Utilidades de búsqueda sin acentos y formato de nombre de contacto (Gmail)
+// ============================================================================
+export function normalizeSearchText(str) {
+  return String(str || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+const CONTACT_MONTHS_ES = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
+const SURNAME_PARTICLES = new Set(['de', 'del', 'la', 'las', 'los', 'san', 'santa', 'mc', 'mac', 'van', 'von', 'y']);
+
+export function buildTripContactName({
+  holderName = '',
+  tourKeyword = '',
+  tourTitle = '',
+  departureDate = '',
+} = {}) {
+  const tokens = String(holderName || '').replace(/\s+/g, ' ').trim().split(' ').filter(Boolean);
+  if (tokens.length === 0) return '';
+
+  const popSurnameUnit = (arr) => {
+    if (!arr.length) return '';
+    const unit = [arr.pop()];
+    while (arr.length && SURNAME_PARTICLES.has(arr[arr.length - 1].toLowerCase())) {
+      unit.unshift(arr.pop());
+    }
+    return unit.join(' ');
+  };
+
+  let firstName = '';
+  let firstSurname = '';
+  if (tokens.length === 1) {
+    firstName = tokens[0];
+  } else if (tokens.length === 2) {
+    firstName = tokens[0];
+    firstSurname = tokens[1];
+  } else {
+    const work = [...tokens];
+    const lastUnit = popSurnameUnit(work);
+    if (work.length === 1) {
+      firstName = work[0];
+      firstSurname = lastUnit;
+    } else if (work.length === 0) {
+      firstName = tokens[0];
+    } else {
+      const prevUnit = popSurnameUnit(work);
+      if (work.length === 0) {
+        firstName = tokens[0];
+        firstSurname = lastUnit;
+      } else {
+        firstName = work[0];
+        firstSurname = prevUnit;
+      }
+    }
+  }
+
+  let kw = String(tourKeyword || '').trim().replace(/[^a-zA-Z0-9]/g, '');
+  if (!kw) {
+    const cleanTitle = String(tourTitle || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+    const words = cleanTitle.split(/[^a-zA-Z0-9]+/).filter((w) => w.length >= 2);
+    kw = (words[0] || 'Tour').slice(0, 8);
+  }
+  if (kw) {
+    kw = kw.charAt(0).toUpperCase() + kw.slice(1);
+  }
+
+  let dateCode = '';
+  const m = String(departureDate || '').trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) {
+    const yy = m[1].slice(2);
+    const mm = Number(m[2]);
+    if (mm >= 1 && mm <= 12) {
+      dateCode = `${CONTACT_MONTHS_ES[mm - 1]}${yy}`;
+    }
+  }
+
+  const tripCode = `${kw}${dateCode}`.trim();
+  return [firstName, firstSurname, tripCode].filter(Boolean).join(' ');
+}

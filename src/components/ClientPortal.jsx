@@ -369,6 +369,9 @@ export default function ClientPortal({
     [lapInfantEntries]
   );
   const [promoAppliedAtPaymentStep, setPromoAppliedAtPaymentStep] = useState(false);
+  const [clientNotes, setClientNotes] = useState(() =>
+    hasUsableDraft ? String(initialDraft.clientNotes || '') : ''
+  );
 
   // Contrato, firma y pago
   const [contractAccepted, setContractAccepted] = useState(() =>
@@ -808,6 +811,7 @@ export default function ClientPortal({
       attendeeAges,
       lapInfantEntries,
       lapInfantNames,
+      clientNotes,
       contractAccepted,
       hasSignature,
       signatureDataUrl,
@@ -843,6 +847,7 @@ export default function ClientPortal({
     attendeeAges,
     lapInfantEntries,
     lapInfantNames,
+    clientNotes,
     contractAccepted,
     hasSignature,
     signatureDataUrl,
@@ -1678,6 +1683,7 @@ export default function ClientPortal({
         package_selections: packageSelectionsPayload,
         room_arrangement: roomSummaryInfo.roomArrangementPayload,
         room_summary: roomSummaryInfo.roomSummaryText,
+        client_notes: String(clientNotes || '').trim(),
       };
 
       let createdRes = null;
@@ -1782,6 +1788,7 @@ export default function ClientPortal({
           attendeeAges,
           lapInfantEntries,
           lapInfantNames,
+          clientNotes,
           contractAccepted,
           hasSignature,
           signatureDataUrl,
@@ -1991,6 +1998,7 @@ export default function ClientPortal({
     setLapInfantEntries([]);
     setEmailConsent(true);
     setPromoAppliedAtPaymentStep(false);
+    setClientNotes('');
     setContractAccepted(false);
     setReceiptFile(null);
     setCardManualMode(false);
@@ -3846,6 +3854,29 @@ export default function ClientPortal({
                   </div>
                 </div>
               )}
+            </div>
+
+            {/* Nota o solicitud opcional para la agencia */}
+            <div className="space-y-2.5 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+              <div>
+                <h3 className="text-base font-black text-slate-900">
+                  Nota o solicitud para la agencia (opcional)
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Si deseas dejar algún comentario como <em>"lugares de enmedio"</em>, <em>"viajamos junto con la reserva de..."</em> o alguna indicación especial, escríbelo aquí.
+                </p>
+              </div>
+              <textarea
+                rows={3}
+                maxLength={500}
+                value={clientNotes}
+                onChange={(e) => setClientNotes(e.target.value)}
+                placeholder="Ej. Preferimos asientos en la parte media del autobús o viajar cerca de la familia López..."
+                className="w-full rounded-2xl border border-slate-300 bg-slate-50 px-4 py-3 text-sm text-slate-800 focus:border-blue-500 focus:bg-white focus:outline-none"
+              />
+              <p className="text-[11px] text-slate-400">
+                Las solicitudes de lugares en la unidad quedan sujetas a disponibilidad y orden de reservación.
+              </p>
             </div>
           </div>
         );
