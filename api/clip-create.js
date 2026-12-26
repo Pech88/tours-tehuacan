@@ -28,7 +28,7 @@ export default async function handler(req, res) {
 
     // 1. Verificar que la reservación exista y coincida con el folio
     const resRows = await supabaseRest(
-      `reservations?id=eq.${encodeURIComponent(reservationId)}&select=id,folio,tour_id,tour_title,holder_name,total_amount,total_paid,package_selections&limit=1`
+      `reservations?id=eq.${encodeURIComponent(reservationId)}&select=id,folio,tour_id,tour_title,holder_name,total_amount,total_paid&limit=1`
     );
     const reservation = Array.isArray(resRows) && resRows.length > 0 ? resRows[0] : null;
     if (!reservation || String(reservation.folio || '').trim().toUpperCase() !== folio) {
@@ -45,69 +45,32 @@ export default async function handler(req, res) {
       });
     }
 
-    // 2. Verificar si el tour ofrece 3 MSI (máximo 3 MSI, y Clip exige mínimo $300 MXN para MSI)
-    let offers3Msi = body.offers3Msi !== undefined ? Boolean(body.offers3Msi) : true;
-    if (reservation.tour_id) {
-      try {
-        const tourRows = await supabaseRest(
-          `tours?id=eq.${encodeURIComponent(reservation.tour_id)}&select=id,packages&limit=1`
-        );
-        const tourObj = Array.isArray(tourRows) && tourRows.length > 0 ? tourRows[0] : null;
-        if (tourObj && Array.isArray(tourObj.packages) && tourObj.packages.length > 0) {
-          const pkg0 = tourObj.packages[0];
-          if (pkg0?.offers_3msi !== undefined && pkg0?.offers_3msi !== null) {
-            offers3Msi = Boolean(pkg0.offers_3msi);
-          } else if (pkg0?.is_concert) {
-            offers3Msi = false;
-          }
-        }
-      } catch {
-        // Usar valor enviado desde el cliente si no se pudo consultar tours
-      }
-    }
-
-    const allow3Msi = Boolean(offers3Msi) && amount >= 300;
     const baseUrl = getRequestBaseUrl(req);
     const kindLabel = paymentType === 'abono' ? 'Abono' : 'Anticipo';
-    const purchaseDesc = `${kindLabel} ${reservation.folio} - ${reservation.tour_title || 'Tours Tehuacán'}`.slice(
-      0,
-      250
-    );
-    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000)
-      .toISOString()
-      .replace(/\.\d{3}Z$/, 'Z');
+    const cleanTitle = String(reservation.tour_title || 'Tours Tehuacan')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-zA-Z0-9\s\-.:]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const purchaseDesc = `${kindLabel} ${reservation.folio} - ${cleanTitle}`.slice(0, 200);
 
-    // IMPORTANTE: Nunca enviar installments_msi: [] (arreglo vacío rompe la pantalla pago.clip.mx/v3).
-    // Cuando amount < 300 o no aplica 3 MSI, simplemente omitimos installments_msi.
-    const customPaymentOptions = {
-      payment_method_types: ['debit', 'credit'],
-    };
-    if (allow3Msi) {
-      customPaymentOptions.installments_msi = [3];
-    }
-
+    // Payload mínimo oficial de Clip Checkout v2:
+    // Usa directamente las preferencias de tu cuenta Clip (tarjetas crédito/débito, sin efectivo en tiendas y máx. 3 MSI)
+    // evitando campos opcionales que provocan internalError/handle_payment_error en pago.clip.mx/v3.
     const payload = {
       amount,
       currency: 'MXN',
       purchase_description: purchaseDesc,
-      expires_at: expiresAt,
       redirection_url: {
         success: `${baseUrl}/?folio=${encodeURIComponent(reservation.folio)}&clip_return=success`,
         error: `${baseUrl}/?folio=${encodeURIComponent(reservation.folio)}&clip_return=error`,
         default: `${baseUrl}/?folio=${encodeURIComponent(reservation.folio)}&clip_return=pending`,
       },
       webhook_url: `${baseUrl}/api/clip-webhook`,
-      override_settings: {
-        locale: 'es-MX',
-        tip_enabled: false,
-      },
-      custom_payment_options: customPaymentOptions,
-      metadata: {
-        external_reference: `${reservation.folio}:${paymentType}`,
-      },
     };
 
-    // 3. Crear link de pago en Clip
+    // 2. Crear link de pago en Clip
     const clipResp = await createClipCheckoutLink(payload);
 
     if (!clipResp.ok || !clipResp.data?.payment_request_url || !clipResp.data?.payment_request_id) {
@@ -124,7 +87,7 @@ export default async function handler(req, res) {
     const paymentRequestId = String(clipResp.data.payment_request_id).trim();
     const paymentRequestUrl = String(clipResp.data.payment_request_url).trim();
 
-    // 4. Registrar el intento pendiente en reservation_payments para rastreo y confirmación automática
+    // 3. Registrar el intento pendiente en reservation_payments para rastreo y confirmación automática
     await supabaseRest('reservation_payments', {
       method: 'POST',
       body: [
@@ -144,7 +107,6 @@ export default async function handler(req, res) {
       payment_request_id: paymentRequestId,
       payment_request_url: paymentRequestUrl,
       status: clipResp.data.status || 'CHECKOUT_CREATED',
-      allow_3msi: allow3Msi,
     });
   } catch (err) {
     return res.status(500).json({
