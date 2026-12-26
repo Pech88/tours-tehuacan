@@ -920,13 +920,39 @@ export default function AgencyPanel({
 
       if (error) throw error;
 
+      let contactSyncMsg = '';
+      const normNextSt = normalizeStatus(chosenStatus);
+      const isConfirmedSt =
+        normNextSt === 'confirmada' || normNextSt === 'liquidada' || normNextSt === 'reservada';
+      const origSt = normalizeStatus(resEditModal.originalRes?.status);
+      const wasUnconfirmed =
+        !resEditModal.originalRes?.reviewed_by_agency ||
+        !origSt ||
+        origSt === 'pendiente_confirmacion' ||
+        origSt === 'pendiente_pago_tarjeta' ||
+        origSt === 'pendiente' ||
+        origSt === 'nueva';
+      const phoneChanged =
+        String(resEditModal.phone || '').replace(/\D/g, '') !==
+        String(resEditModal.originalRes?.phone || '').replace(/\D/g, '');
+      const hasValidPhone = String(resEditModal.phone || '').replace(/\D/g, '').length >= 10;
+
+      if (isConfirmedSt && hasValidPhone && (wasUnconfirmed || phoneChanged || !String(resEditModal.contact_name || '').trim())) {
+        const cRes = await syncContactForReservation(resEditModal.id, { silent: true });
+        if (cRes?.syncedToGoogle) {
+          contactSyncMsg = cRes.existed
+            ? ` Contacto Gmail existente: "${cRes.contactName}".`
+            : ` Contacto guardado en Gmail: "${cRes.contactName}".`;
+        }
+      }
+
       setManualEdits((prev) => {
         const copy = { ...prev };
         delete copy[resEditModal.id];
         return copy;
       });
       closeFullResEditor();
-      setFeedback(`Reservación ${updateObj.folio} actualizada completamente.`);
+      setFeedback(`Reservación ${updateObj.folio} actualizada completamente.${contactSyncMsg}`);
       await onRefreshAll?.();
     } catch (err) {
       setErrorMsg(err?.message || 'No se pudieron guardar los cambios de la reservación.');
@@ -2150,6 +2176,16 @@ export default function AgencyPanel({
 
       if (error) throw error;
 
+      let contactSyncMsg = '';
+      if (String(res.phone || '').replace(/\D/g, '').length >= 10) {
+        const cRes = await syncContactForReservation(res.id, { silent: true });
+        if (cRes?.syncedToGoogle) {
+          contactSyncMsg = cRes.existed
+            ? ` Contacto Gmail existente: "${cRes.contactName}".`
+            : ` Contacto guardado en Gmail: "${cRes.contactName}".`;
+        }
+      }
+
       setManualEdits((prev) => {
         const next = { ...prev };
         delete next[res.id];
@@ -2160,10 +2196,10 @@ export default function AgencyPanel({
 
       if (res.pendingPayments.length > 0) {
         setFeedback(
-          `Reservación ${res.folio} guardada. Sigue en pendientes porque tiene ${res.pendingPayments.length} comprobante(s) por aprobar o rechazar.`
+          `Reservación ${res.folio} guardada.${contactSyncMsg} Sigue en pendientes porque tiene ${res.pendingPayments.length} comprobante(s) por aprobar o rechazar.`
         );
       } else {
-        setFeedback(`Reservación ${res.folio} actualizada y marcada como revisada.`);
+        setFeedback(`Reservación ${res.folio} actualizada y marcada como revisada.${contactSyncMsg}`);
       }
     } catch (err) {
       setErrorMsg(err?.message || 'No se pudo actualizar la reservación.');
