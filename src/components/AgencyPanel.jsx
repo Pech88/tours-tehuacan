@@ -414,6 +414,178 @@ function buildWhatsAppUrl({ phone, message, mode }) {
 }
 
 
+
+const SEAT_LOCAL_KEY = 'tt_assigned_seats_local_v1';
+
+function readLocalSeatsMap() {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(SEAT_LOCAL_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalSeatsMap(map) {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(SEAT_LOCAL_KEY, JSON.stringify(map || {}));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+/**
+ * Convierte texto libre de asientos en arreglo canónico de etiquetas.
+ * Ejemplos:
+ *  - "A1: 23-25"            -> ["A1:23", "A1:24", "A1:25"]
+ *  - "A2: 10, 15 y 11"      -> ["A2:10", "A2:15", "A2:11"]
+ *  - "A1: 23-25; A2: 10,11" -> ["A1:23", "A1:24", "A1:25", "A2:10", "A2:11"]
+ *  - "23-25"                -> ["23", "24", "25"]
+ *  - "10, 15 y 11"          -> ["10", "15", "11"]
+ */
+function parseAssignedSeats(raw) {
+  if (Array.isArray(raw)) {
+    const out = [];
+    const seen = new Set();
+    raw.forEach((item) => {
+      const s = String(item || '').trim().toUpperCase();
+      if (s && !seen.has(s)) {
+        seen.add(s);
+        out.push(s);
+      }
+    });
+    return out;
+  }
+
+  const text = String(raw || '').trim();
+  if (!text) return [];
+
+  let norm = text
+    .replace(/[;\n/|]+/g, ',')
+    .replace(/(?:^|[\s,])(?:y|e)(?=[\s,]|$)/gi, ',')
+    .replace(/\s*&\s*/g, ',')
+    .replace(/(\d+)\s*(?:-|–|—|\ba\b|\bal\b)\s*(\d+)/gi, '$1-$2')
+    .replace(/([\d\s])\s+([A-Za-z][A-Za-z0-9]*\s*:)/g, '$1,$2');
+
+  const out = [];
+  const seen = new Set();
+  let activePrefix = '';
+
+  const addSeat = (label) => {
+    const clean = String(label || '').trim().toUpperCase();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  };
+
+  norm.split(',').forEach((chunk) => {
+    let part = chunk.trim();
+    if (!part) return;
+
+    const mPref = part.match(/^([A-Za-z][A-Za-z0-9\s]{0,11}?)\s*:\s*(.*)$/);
+    if (mPref) {
+      activePrefix = mPref[1].replace(/\s+/g, '').toUpperCase();
+      part = mPref[2].trim();
+      if (!part) return;
+    }
+
+    part.split(/\s+/).forEach((rawTok) => {
+      const tok = rawTok.trim();
+      if (!tok) return;
+
+      // Caso 1: prefijo inline + rango (ej. A1-23-25 o PB-1-3)
+      const mPr = tok.match(/^([A-Za-z][A-Za-z0-9]*)[-](\d+)-(\d+)$/);
+      if (mPr) {
+        const pref = mPr[1].toUpperCase();
+        const a = Number(mPr[2]);
+        const b = Number(mPr[3]);
+        const lo = Math.min(a, b);
+        const hi = Math.max(a, b);
+        if (hi - lo <= 80) {
+          for (let n = lo; n <= hi; n += 1) addSeat(`${pref}:${n}`);
+        } else {
+          addSeat(`${pref}:${a}`);
+          addSeat(`${pref}:${b}`);
+        }
+        return;
+      }
+
+      // Caso 2: prefijo inline + asiento único (ej. A1-23 o PB-5)
+      const mPs = tok.match(/^([A-Za-z][A-Za-z0-9]*)[-](\d+[A-Za-z]?)$/);
+      if (mPs) {
+        addSeat(`${mPs[1].toUpperCase()}:${mPs[2].toUpperCase()}`);
+        return;
+      }
+
+      // Caso 3: rango numérico puro (ej. 23-25)
+      const mRng = tok.match(/^(\d+)-(\d+)$/);
+      if (mRng) {
+        const a = Number(mRng[1]);
+        const b = Number(mRng[2]);
+        const lo = Math.min(a, b);
+        const hi = Math.max(a, b);
+        if (hi - lo <= 80) {
+          for (let n = lo; n <= hi; n += 1) {
+            addSeat(activePrefix ? `${activePrefix}:${n}` : String(n));
+          }
+        } else {
+          addSeat(activePrefix ? `${activePrefix}:${a}` : String(a));
+          addSeat(activePrefix ? `${activePrefix}:${b}` : String(b));
+        }
+        return;
+      }
+
+      // Caso 4: asiento individual
+      if (activePrefix && /^\d+[A-Za-z]?$/.test(tok)) {
+        addSeat(`${activePrefix}:${tok.toUpperCase()}`);
+      } else {
+        addSeat(tok.toUpperCase());
+      }
+    });
+  });
+
+  return out;
+}
+
+function formatAssignedSeatsDisplay(seats, { forInput = false } = {}) {
+  const arr = parseAssignedSeats(seats);
+  if (arr.length === 0) return '';
+  const groups = [];
+  const groupMap = {};
+  arr.forEach((s) => {
+    const colonIdx = s.indexOf(':');
+    const pref = colonIdx > 0 ? s.slice(0, colonIdx) : '';
+    const val = colonIdx > 0 ? s.slice(colonIdx + 1) : s;
+    if (!groupMap[pref]) {
+      groupMap[pref] = [];
+      groups.push(pref);
+    }
+    groupMap[pref].push(val);
+  });
+  return groups
+    .map((pref) => {
+      const joined = groupMap[pref].join(', ');
+      return pref ? `${pref}: ${joined}` : joined;
+    })
+    .join(forInput ? '; ' : ' · ');
+}
+
+function sortSeatValuesNatural(a, b) {
+  const ma = String(a).match(/^(\d+)(.*)$/);
+  const mb = String(b).match(/^(\d+)(.*)$/);
+  if (ma && mb) {
+    const diff = Number(ma[1]) - Number(mb[1]);
+    if (diff !== 0) return diff;
+    return String(ma[2]).localeCompare(String(mb[2]), 'es');
+  }
+  return String(a).localeCompare(String(b), 'es');
+}
+
 const BOARDING_LOCAL_KEY = 'tt_boarding_local_v1';
 
 function readLocalBoardedMap() {
@@ -1100,6 +1272,17 @@ export default function AgencyPanel({
   const [boardingBusyAction, setBoardingBusyAction] = useState('');
   const [boardingLocalFeedback, setBoardingLocalFeedback] = useState('');
   const [localBoardedMap, setLocalBoardedMap] = useState(() => readLocalBoardedMap());
+  const [boardingSubView, setBoardingSubView] = useState('checkin'); // 'checkin' | 'seats'
+  const [boardingSeatsDraft, setBoardingSeatsDraft] = useState('');
+  const [seatAssignDrafts, setSeatAssignDrafts] = useState({});
+  const [seatAssignFilter, setSeatAssignFilter] = useState('ALL'); // 'ALL' | 'UNASSIGNED' | 'ISSUES' | 'NOTES' | 'DONE'
+  const [seatAssignQuery, setSeatAssignQuery] = useState('');
+  const [savingSeatResId, setSavingSeatResId] = useState(null);
+  const [savingAllSeats, setSavingAllSeats] = useState(false);
+  const [seatAssignFeedback, setSeatAssignFeedback] = useState('');
+  const [showSeatMapOverview, setShowSeatMapOverview] = useState(true);
+  const [localSeatsMap, setLocalSeatsMap] = useState(() => readLocalSeatsMap());
+  const seatInputRefs = useRef({});
 
   // Wrappers de navegación con History API real (cada apertura crea una entrada genuina)
   const openPreviewModal = (nextModal) => {
@@ -1226,6 +1409,7 @@ export default function AgencyPanel({
       room_arrangement: rawRooms,
       attendee_names: rawAttendees.length > 0 ? rawAttendees : [String(res.holder_name || '')],
       contact_name: String(res.contact_name || ''),
+      assigned_seats_text: formatAssignedSeatsDisplay(res.assignedSeatsList, { forInput: true }),
       client_notes: String(res.client_notes || ''),
       agency_notes: String(res.agency_notes || ''),
     });
@@ -1363,6 +1547,7 @@ export default function AgencyPanel({
         room_summary: resEditModal.room_summary.trim(),
         package_selections: nextPackageSelections,
         contact_name: String(resEditModal.contact_name || '').trim(),
+        assigned_seats: parseAssignedSeats(resEditModal.assigned_seats_text || ''),
         client_notes: String(resEditModal.client_notes || '').trim(),
         agency_notes: resEditModal.agency_notes || '',
         reviewed_by_agency: true,
@@ -1855,6 +2040,10 @@ export default function AgencyPanel({
       };
       if (transferModal.reset_wa_group_sent) {
         updatePayload.wa_group_sent_at = null;
+      }
+      // Al cambiar de viaje/fecha, limpiar asientos del autobús anterior si existían
+      if (Array.isArray(origRes.assigned_seats) && origRes.assigned_seats.length > 0) {
+        updatePayload.assigned_seats = [];
       }
 
       const { error } = await supabase
@@ -2349,11 +2538,19 @@ export default function AgencyPanel({
         computedStatus,
         attendeesText,
         totalSeats,
+        assignedSeatsList: Object.prototype.hasOwnProperty.call(localSeatsMap, String(res.id))
+          ? parseAssignedSeats(localSeatsMap[String(res.id)])
+          : parseAssignedSeats(res.assigned_seats),
+        assignedSeatsDisplay: formatAssignedSeatsDisplay(
+          Object.prototype.hasOwnProperty.call(localSeatsMap, String(res.id))
+            ? localSeatsMap[String(res.id)]
+            : res.assigned_seats
+        ),
         hasClientPrice,
         clientPriceLabel: hasClientPrice ? 'SI' : 'NO',
       };
     });
-  }, [reservations, toursById, paymentsByReservation]);
+  }, [reservations, toursById, paymentsByReservation, localSeatsMap]);
 
   const deletedTourTitles = useMemo(() => {
     const set = new Set();
@@ -2415,6 +2612,8 @@ export default function AgencyPanel({
           r.attendeesText,
           r.promo_code_used,
           r.client_notes,
+          r.assignedSeatsDisplay,
+          ...(r.assignedSeatsList || []),
         ]
           .filter(Boolean)
           .join(' ')
@@ -4153,7 +4352,7 @@ export default function AgencyPanel({
   const boardingTripReservations = useMemo(() => {
     if (!boardingTourId) return [];
     const targetDateISO = String(boardingSelectedDateObj?.departure_date || '').slice(0, 10);
-    return enrichedReservations.filter((r) => {
+    const list = enrichedReservations.filter((r) => {
       if (r.isAbandonedClipDraft) return false;
       const st = normalizeStatus(r.status);
       if (st === 'cancelada' || st === 'cancelled' || st === 'rechazada') return false;
@@ -4168,6 +4367,13 @@ export default function AgencyPanel({
         );
       }
       return String(r.tour_id) === String(boardingTourId);
+    });
+    // Orden cronológico: de la reservación más antigua a la más reciente
+    return [...list].sort((a, b) => {
+      const ta = new Date(a.created_at || a.contract_accepted_at || 0).getTime() || 0;
+      const tb = new Date(b.created_at || b.contract_accepted_at || 0).getTime() || 0;
+      if (ta !== tb) return ta - tb;
+      return String(a.id).localeCompare(String(b.id));
     });
   }, [enrichedReservations, boardingTourId, boardingSelectedDateObj]);
 
@@ -4220,6 +4426,8 @@ export default function AgencyPanel({
           r.attendeesText,
           r.agency_notes,
           r.client_notes,
+          r.assignedSeatsDisplay,
+          ...(r.assignedSeatsList || []),
         ]
           .filter(Boolean)
           .join(' ')
@@ -4227,6 +4435,245 @@ export default function AgencyPanel({
       return hay.includes(q);
     });
   }, [boardingTripReservations, boardingFilter, boardingListQuery, localBoardedMap]);
+
+  // Análisis en vivo de asientos asignados del viaje/fecha (conflictos, conteos y resumen por autobús)
+  const seatAssignmentMeta = useMemo(() => {
+    const effectiveSeatsByResId = {};
+    const seatOwners = {}; // seatKey -> [{ id, folio, holder }]
+    const dirtyResIds = [];
+
+    boardingTripReservations.forEach((r) => {
+      const idKey = String(r.id);
+      const hasDraft = Object.prototype.hasOwnProperty.call(seatAssignDrafts, idKey);
+      const savedSeats = r.assignedSeatsList || [];
+      const currentSeats = hasDraft ? parseAssignedSeats(seatAssignDrafts[idKey]) : savedSeats;
+
+      effectiveSeatsByResId[idKey] = currentSeats;
+      if (hasDraft && JSON.stringify(currentSeats) !== JSON.stringify(savedSeats)) {
+        dirtyResIds.push(r.id);
+      }
+
+      currentSeats.forEach((seatKey) => {
+        if (!seatOwners[seatKey]) seatOwners[seatKey] = [];
+        seatOwners[seatKey].push({
+          id: idKey,
+          folio: r.folio || '',
+          holder: r.holder_name || 'Sin nombre',
+        });
+      });
+    });
+
+    const conflictsByResId = {};
+    let totalSeatsNeeded = 0;
+    let totalSeatsAssigned = 0;
+    let completeResCount = 0;
+    let unassignedResCount = 0;
+    let issueResCount = 0;
+    let withClientNoteCount = 0;
+
+    boardingTripReservations.forEach((r) => {
+      const idKey = String(r.id);
+      const cur = effectiveSeatsByResId[idKey] || [];
+      const conflicts = [];
+      cur.forEach((seatKey) => {
+        const others = (seatOwners[seatKey] || []).filter((o) => o.id !== idKey);
+        if (others.length > 0) {
+          conflicts.push({
+            seat: seatKey,
+            others,
+          });
+        }
+      });
+      conflictsByResId[idKey] = conflicts;
+
+      const needed = Number(r.totalSeats) || 0;
+      totalSeatsNeeded += needed;
+      totalSeatsAssigned += cur.length;
+
+      if (String(r.client_notes || '').trim()) {
+        withClientNoteCount += 1;
+      }
+      if (cur.length === 0) {
+        unassignedResCount += 1;
+      } else if (conflicts.length > 0 || cur.length !== needed) {
+        issueResCount += 1;
+      } else {
+        completeResCount += 1;
+      }
+    });
+
+    // Agrupar asientos ocupados por autobús/prefijo (ej. A1, A2, Sin prefijo)
+    const busGroupMap = {};
+    Object.keys(seatOwners).forEach((seatKey) => {
+      const colonIdx = seatKey.indexOf(':');
+      const pref = colonIdx > 0 ? seatKey.slice(0, colonIdx) : '';
+      const val = colonIdx > 0 ? seatKey.slice(colonIdx + 1) : seatKey;
+      const busLabel = pref || 'General';
+      if (!busGroupMap[busLabel]) busGroupMap[busLabel] = [];
+      busGroupMap[busLabel].push({
+        seatKey,
+        val,
+        duplicate: seatOwners[seatKey].length > 1,
+        owners: seatOwners[seatKey],
+      });
+    });
+
+    const busGroups = Object.keys(busGroupMap)
+      .sort((a, b) => a.localeCompare(b, 'es'))
+      .map((busLabel) => ({
+        busLabel,
+        items: busGroupMap[busLabel].sort((x, y) => sortSeatValuesNatural(x.val, y.val)),
+      }));
+
+    return {
+      effectiveSeatsByResId,
+      seatOwners,
+      conflictsByResId,
+      dirtyResIds,
+      totalSeatsNeeded,
+      totalSeatsAssigned,
+      completeResCount,
+      unassignedResCount,
+      issueResCount,
+      withClientNoteCount,
+      busGroups,
+    };
+  }, [boardingTripReservations, seatAssignDrafts]);
+
+  const filteredSeatAssignList = useMemo(() => {
+    const q = normalizeSearchText(seatAssignQuery);
+    return boardingTripReservations.filter((r) => {
+      const idKey = String(r.id);
+      const cur = seatAssignmentMeta.effectiveSeatsByResId[idKey] || [];
+      const conflicts = seatAssignmentMeta.conflictsByResId[idKey] || [];
+      const needed = Number(r.totalSeats) || 0;
+      const isComplete = cur.length > 0 && cur.length === needed && conflicts.length === 0;
+      const hasIssue = cur.length > 0 && (cur.length !== needed || conflicts.length > 0);
+
+      if (seatAssignFilter === 'UNASSIGNED' && cur.length > 0) return false;
+      if (seatAssignFilter === 'ISSUES' && !hasIssue) return false;
+      if (seatAssignFilter === 'NOTES' && !String(r.client_notes || '').trim()) return false;
+      if (seatAssignFilter === 'DONE' && !isComplete) return false;
+
+      if (!q) return true;
+      const hay = normalizeSearchText(
+        [
+          r.folio,
+          r.holder_name,
+          r.contact_name,
+          r.attendeesText,
+          r.client_notes,
+          r.agency_notes,
+          formatAssignedSeatsDisplay(cur),
+          ...cur,
+        ]
+          .filter(Boolean)
+          .join(' ')
+      );
+      return hay.includes(q);
+    });
+  }, [boardingTripReservations, seatAssignFilter, seatAssignQuery, seatAssignmentMeta]);
+
+  // Guardar asientos asignados de una reservación (instantáneo, sin tocar Gmail)
+  const saveAssignedSeatsForReservation = async (
+    resObj,
+    rawInputText,
+    { skipRefresh = false, fromBoardingCard = false } = {}
+  ) => {
+    if (!resObj) return false;
+    const parsedSeats = parseAssignedSeats(rawInputText);
+    const idKey = String(resObj.id);
+
+    if (fromBoardingCard) {
+      setBoardingBusyAction('seats');
+      setBoardingLocalFeedback('');
+    } else {
+      setSavingSeatResId(resObj.id);
+      setSeatAssignFeedback('');
+    }
+
+    try {
+      const { error } = await supabase
+        .from('reservations')
+        .update({ assigned_seats: parsedSeats })
+        .eq('id', resObj.id);
+
+      if (error) {
+        // Respaldo en localStorage si aún no se corre el SQL de assigned_seats
+        setLocalSeatsMap((prev) => {
+          const next = { ...prev, [idKey]: parsedSeats };
+          writeLocalSeatsMap(next);
+          return next;
+        });
+        const warnMsg =
+          'Guardado solo en este dispositivo (ejecuta supabase-asientos.sql en Supabase para sincronizarlo en la nube).';
+        if (fromBoardingCard) setBoardingLocalFeedback(warnMsg);
+        else setSeatAssignFeedback(warnMsg);
+      } else {
+        setLocalSeatsMap((prev) => {
+          if (!Object.prototype.hasOwnProperty.call(prev, idKey)) return prev;
+          const next = { ...prev };
+          delete next[idKey];
+          writeLocalSeatsMap(next);
+          return next;
+        });
+        setSeatAssignDrafts((prev) => {
+          if (!Object.prototype.hasOwnProperty.call(prev, idKey)) return prev;
+          const next = { ...prev };
+          delete next[idKey];
+          return next;
+        });
+
+        const formatted = formatAssignedSeatsDisplay(parsedSeats);
+        const okMsg = formatted
+          ? `✓ Asientos guardados para ${resObj.holder_name || resObj.folio}: ${formatted}`
+          : `✓ Asientos limpiados para ${resObj.holder_name || resObj.folio}.`;
+        if (fromBoardingCard) {
+          setBoardingSeatsDraft(formatAssignedSeatsDisplay(parsedSeats, { forInput: true }));
+          setBoardingLocalFeedback(okMsg);
+        } else {
+          setSeatAssignFeedback(okMsg);
+        }
+
+        if (!skipRefresh) {
+          await onRefreshAll?.();
+        }
+      }
+      return true;
+    } catch (err) {
+      const errTxt = `Error al guardar asientos: ${err?.message || 'intenta de nuevo.'}`;
+      if (fromBoardingCard) setBoardingLocalFeedback(errTxt);
+      else setSeatAssignFeedback(errTxt);
+      return false;
+    } finally {
+      if (fromBoardingCard) setBoardingBusyAction('');
+      else setSavingSeatResId(null);
+    }
+  };
+
+  const handleSaveAllPendingSeatDrafts = async () => {
+    const dirtyIds = seatAssignmentMeta.dirtyResIds;
+    if (dirtyIds.length === 0) return;
+    setSavingAllSeats(true);
+    setSeatAssignFeedback('');
+    try {
+      let savedCount = 0;
+      for (const rId of dirtyIds) {
+        const resObj = boardingTripReservations.find((x) => String(x.id) === String(rId));
+        if (!resObj) continue;
+        const ok = await saveAssignedSeatsForReservation(
+          resObj,
+          seatAssignDrafts[String(rId)] ?? '',
+          { skipRefresh: true }
+        );
+        if (ok) savedCount += 1;
+      }
+      await onRefreshAll?.();
+      setSeatAssignFeedback(`✓ Se guardaron los asientos de ${savedCount} reservación(es).`);
+    } finally {
+      setSavingAllSeats(false);
+    }
+  };
 
   const boardingActiveRes = useMemo(() => {
     if (!boardingActiveResId) return null;
@@ -4238,6 +4685,7 @@ export default function AgencyPanel({
   const openBoardingPassenger = (resObj, fromScan = false) => {
     if (!resObj) return;
     setBoardingActiveResId(resObj.id);
+    setBoardingSeatsDraft(formatAssignedSeatsDisplay(resObj.assignedSeatsList, { forInput: true }));
     setBoardingNoteDraft(String(resObj.agency_notes || ''));
     setBoardingPayDraft(resObj.remaining > 0 ? String(resObj.remaining) : '');
     setBoardingLocalFeedback('');
@@ -4819,6 +5267,17 @@ export default function AgencyPanel({
               <span className="font-bold">Acomodo de habitaciones:</span>{' '}
               <span>
                 {res.room_summary || formatRoomArrangementSummary(res.room_arrangement)}
+              </span>
+            </div>
+          )}
+          {res.assignedSeatsDisplay && (
+            <div className="sm:col-span-2 flex flex-wrap items-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs text-indigo-950">
+              <span className="font-extrabold">🪑 Asientos asignados:</span>
+              <span className="font-mono text-sm font-black text-indigo-900">
+                {res.assignedSeatsDisplay}
+              </span>
+              <span className="text-[11px] text-indigo-700">
+                ({res.assignedSeatsList.length}/{res.totalSeats})
               </span>
             </div>
           )}
@@ -8054,26 +8513,58 @@ export default function AgencyPanel({
                   Escanea los códigos QR de los pases para ver asientos anotados, registrar abonos al instante (sin esperar a Gmail) y pasar lista.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setBoardingScanAlert(null);
-                  setBoardingLocalFeedback('');
-                  if (boardingScannerOpen) {
-                    setBoardingScannerOpen(false);
-                  } else {
-                    setBoardingActiveResId(null);
-                    setBoardingScannerOpen(true);
-                  }
-                }}
-                className={`rounded-xl px-4 py-2.5 text-xs font-extrabold shadow-sm transition ${
-                  boardingScannerOpen
-                    ? 'bg-slate-900 text-white hover:bg-slate-800'
-                    : 'bg-emerald-600 text-white hover:bg-emerald-700'
-                }`}
-              >
-                {boardingScannerOpen ? '✕ Cerrar escáner' : '📷 Abrir cámara QR'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1 rounded-xl border border-slate-200 bg-slate-100 p-1">
+                  <button
+                    type="button"
+                    onClick={() => setBoardingSubView('checkin')}
+                    className={`rounded-lg px-3 py-1.5 text-xs font-extrabold transition ${
+                      boardingSubView === 'checkin'
+                        ? 'bg-slate-900 text-white shadow-sm'
+                        : 'text-slate-700 hover:bg-white'
+                    }`}
+                  >
+                    📷 Abordaje QR
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBoardingScannerOpen(false);
+                      setBoardingSubView('seats');
+                    }}
+                    className={`rounded-lg px-3 py-1.5 text-xs font-extrabold transition ${
+                      boardingSubView === 'seats'
+                        ? 'bg-indigo-600 text-white shadow-sm'
+                        : 'text-indigo-900 hover:bg-white'
+                    }`}
+                  >
+                    🪑 Asignar asientos ({seatAssignmentMeta.totalSeatsAssigned}/{seatAssignmentMeta.totalSeatsNeeded})
+                  </button>
+                </div>
+
+                {boardingSubView === 'checkin' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBoardingScanAlert(null);
+                      setBoardingLocalFeedback('');
+                      if (boardingScannerOpen) {
+                        setBoardingScannerOpen(false);
+                      } else {
+                        setBoardingActiveResId(null);
+                        setBoardingScannerOpen(true);
+                      }
+                    }}
+                    className={`rounded-xl px-4 py-2.5 text-xs font-extrabold shadow-sm transition ${
+                      boardingScannerOpen
+                        ? 'bg-slate-900 text-white hover:bg-slate-800'
+                        : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                    }`}
+                  >
+                    {boardingScannerOpen ? '✕ Cerrar escáner' : '📷 Abrir cámara QR'}
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="grid gap-3 sm:grid-cols-2">
@@ -8152,44 +8643,399 @@ export default function AgencyPanel({
               </div>
             </div>
 
-            {/* Escáner de cámara QR integrado */}
-            <BoardingQrScanner
-              active={boardingScannerOpen}
-              paused={Boolean(boardingActiveRes)}
-              onDetect={handleBoardingQrDetected}
-              onClose={() => setBoardingScannerOpen(false)}
-            />
+            {boardingSubView === 'checkin' && (
+              <>
+                {/* Escáner de cámara QR integrado */}
+                <BoardingQrScanner
+                  active={boardingScannerOpen}
+                  paused={Boolean(boardingActiveRes)}
+                  onDetect={handleBoardingQrDetected}
+                  onClose={() => setBoardingScannerOpen(false)}
+                />
 
-            {/* Buscador manual rápido de folio (respaldo si alguien no trae QR) */}
-            <form onSubmit={handleBoardingManualLookup} className="flex flex-wrap gap-2">
-              <input
-                type="text"
-                value={boardingManualInput}
-                onChange={(e) => setBoardingManualInput(e.target.value)}
-                placeholder="Escribir folio (ej. TT-2026-...) o nombre y presionar Buscar..."
-                className="min-w-[200px] flex-1 rounded-xl border border-slate-300 px-3.5 py-2 text-xs font-semibold"
-              />
-              <button
-                type="submit"
-                className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-extrabold text-white hover:bg-blue-700"
-              >
-                Buscar pase
-              </button>
-            </form>
+                {/* Buscador manual rápido de folio (respaldo si alguien no trae QR) */}
+                <form onSubmit={handleBoardingManualLookup} className="flex flex-wrap gap-2">
+                  <input
+                    type="text"
+                    value={boardingManualInput}
+                    onChange={(e) => setBoardingManualInput(e.target.value)}
+                    placeholder="Escribir folio (ej. TT-2026-...) o nombre y presionar Buscar..."
+                    className="min-w-[200px] flex-1 rounded-xl border border-slate-300 px-3.5 py-2 text-xs font-semibold"
+                  />
+                  <button
+                    type="submit"
+                    className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-extrabold text-white hover:bg-blue-700"
+                  >
+                    Buscar pase
+                  </button>
+                </form>
 
-            {boardingScanAlert && (
-              <div
-                className={`rounded-xl border-2 px-4 py-3 text-xs font-extrabold ${
-                  boardingScanAlert.type === 'error'
-                    ? 'border-rose-400 bg-rose-50 text-rose-900'
-                    : 'border-amber-400 bg-amber-50 text-amber-950'
-                }`}
-              >
-                {boardingScanAlert.message}
-              </div>
+                {boardingScanAlert && (
+                  <div
+                    className={`rounded-xl border-2 px-4 py-3 text-xs font-extrabold ${
+                      boardingScanAlert.type === 'error'
+                        ? 'border-rose-400 bg-rose-50 text-rose-900'
+                        : 'border-amber-400 bg-amber-50 text-amber-950'
+                    }`}
+                  >
+                    {boardingScanAlert.message}
+                  </div>
+                )}
+              </>
             )}
           </div>
 
+          {/* ================================================================ */}
+          {/* SUB-VISTA B: ASIGNACIÓN RÁPIDA DE ASIENTOS (MÁS ANTIGUA -> RECIENTE) */}
+          {/* ================================================================ */}
+          {boardingSubView === 'seats' && (
+            <div className="space-y-4">
+              {/* Barra de progreso y guardado masivo */}
+              <div className="space-y-3 rounded-2xl border border-indigo-200 bg-indigo-50/50 p-4 sm:p-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h4 className="text-sm font-black text-indigo-950">
+                      🪑 Asignación rápida de asientos (orden de reservación: más antigua primero)
+                    </h4>
+                    <p className="mt-0.5 text-xs text-indigo-900">
+                      Soporta varios autobuses, rangos y letras: escribe por ejemplo{' '}
+                      <strong className="font-mono">A1: 23-25</strong>,{' '}
+                      <strong className="font-mono">A2: 10, 15 y 11</strong> o{' '}
+                      <strong className="font-mono">12-14</strong> y presiona <strong>Enter</strong> para guardar y pasar al siguiente.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {seatAssignmentMeta.dirtyResIds.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={savingAllSeats}
+                        onClick={handleSaveAllPendingSeatDrafts}
+                        className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-extrabold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-50"
+                      >
+                        {savingAllSeats
+                          ? 'Guardando...'
+                          : `💾 Guardar todos los cambios (${seatAssignmentMeta.dirtyResIds.length})`}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setShowSeatMapOverview((v) => !v)}
+                      className="rounded-xl border border-indigo-300 bg-white px-3 py-2 text-xs font-bold text-indigo-900 hover:bg-indigo-50"
+                    >
+                      {showSeatMapOverview ? 'Ocultar mapa ocupado' : 'Ver asientos ocupados'}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Contadores rápidos */}
+                <div className="grid gap-2.5 sm:grid-cols-3 text-xs">
+                  <div className="rounded-xl border border-indigo-200 bg-white px-3.5 py-2.5">
+                    <span className="text-[10px] font-bold uppercase text-slate-500">Asientos asignados</span>
+                    <p className="text-lg font-black text-indigo-900">
+                      {seatAssignmentMeta.totalSeatsAssigned}{' '}
+                      <span className="text-xs font-bold text-slate-500">
+                        / {seatAssignmentMeta.totalSeatsNeeded} lugares
+                      </span>
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-emerald-200 bg-white px-3.5 py-2.5">
+                    <span className="text-[10px] font-bold uppercase text-emerald-700">Reservaciones completas</span>
+                    <p className="text-lg font-black text-emerald-800">
+                      {seatAssignmentMeta.completeResCount}{' '}
+                      <span className="text-xs font-bold text-slate-500">
+                        de {boardingTripReservations.length}
+                      </span>
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-amber-200 bg-white px-3.5 py-2.5">
+                    <span className="text-[10px] font-bold uppercase text-amber-800">Pendientes / con alerta</span>
+                    <p className="text-lg font-black text-amber-900">
+                      {seatAssignmentMeta.unassignedResCount} sin asignar
+                      {seatAssignmentMeta.issueResCount > 0 ? (
+                        <span className="ml-1.5 text-rose-700">
+                          · {seatAssignmentMeta.issueResCount} alerta(s)
+                        </span>
+                      ) : null}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Mapa compacto de asientos ya ocupados por autobús */}
+                {showSeatMapOverview && seatAssignmentMeta.busGroups.length > 0 && (
+                  <div className="space-y-2 rounded-xl border border-indigo-200 bg-white p-3.5 text-xs">
+                    <p className="text-[11px] font-extrabold uppercase tracking-wide text-slate-600">
+                      Asientos ya ocupados en esta salida (por autobús)
+                    </p>
+                    {seatAssignmentMeta.busGroups.map((grp) => (
+                      <div key={grp.busLabel} className="space-y-1">
+                        <p className="text-[11px] font-black text-indigo-900">
+                          🚌 {grp.busLabel} ({grp.items.length} asignado{grp.items.length === 1 ? '' : 's'}):
+                        </p>
+                        <div className="flex flex-wrap gap-1">
+                          {grp.items.map((it) => (
+                            <span
+                              key={it.seatKey}
+                              title={it.owners.map((o) => `${o.holder} (${o.folio})`).join(' · ')}
+                              className={`rounded-md px-2 py-0.5 font-mono text-[11px] font-bold ${
+                                it.duplicate
+                                  ? 'border border-rose-400 bg-rose-100 text-rose-900'
+                                  : 'border border-indigo-200 bg-indigo-50 text-indigo-900'
+                              }`}
+                            >
+                              {it.duplicate ? '⚠️ ' : ''}
+                              {it.val}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {seatAssignFeedback && (
+                  <div className="rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-bold text-blue-900">
+                    {seatAssignFeedback}
+                  </div>
+                )}
+              </div>
+
+              {/* Filtros y lista de filas editables */}
+              <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      { id: 'ALL', label: `Todos (${boardingTripReservations.length})` },
+                      { id: 'UNASSIGNED', label: `Sin asignar (${seatAssignmentMeta.unassignedResCount})` },
+                      { id: 'ISSUES', label: `Alertas (${seatAssignmentMeta.issueResCount})` },
+                      { id: 'NOTES', label: `💬 Con nota (${seatAssignmentMeta.withClientNoteCount})` },
+                      { id: 'DONE', label: `✓ Listos (${seatAssignmentMeta.completeResCount})` },
+                    ].map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setSeatAssignFilter(opt.id)}
+                        className={`rounded-xl px-3 py-1.5 text-xs font-bold transition ${
+                          seatAssignFilter === opt.id
+                            ? 'bg-slate-900 text-white'
+                            : 'border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  <input
+                    type="text"
+                    value={seatAssignQuery}
+                    onChange={(e) => setSeatAssignQuery(e.target.value)}
+                    placeholder="Buscar por titular, folio, nota o asiento..."
+                    className="w-full rounded-xl border border-slate-300 px-3 py-1.5 text-xs sm:w-64"
+                  />
+                </div>
+
+                {filteredSeatAssignList.length === 0 ? (
+                  <p className="rounded-xl border border-dashed border-slate-200 p-5 text-center text-xs text-slate-500">
+                    No hay reservaciones para este filtro.
+                  </p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {filteredSeatAssignList.map((r, rowIdx) => {
+                      const idKey = String(r.id);
+                      const orderNum =
+                        boardingTripReservations.findIndex((x) => String(x.id) === idKey) + 1;
+                      const savedSeats = r.assignedSeatsList || [];
+                      const hasDraft = Object.prototype.hasOwnProperty.call(seatAssignDrafts, idKey);
+                      const inputValue = hasDraft
+                        ? seatAssignDrafts[idKey]
+                        : formatAssignedSeatsDisplay(savedSeats, { forInput: true });
+                      const parsedNow = seatAssignmentMeta.effectiveSeatsByResId[idKey] || [];
+                      const conflicts = seatAssignmentMeta.conflictsByResId[idKey] || [];
+                      const isDirty =
+                        hasDraft && JSON.stringify(parsedNow) !== JSON.stringify(savedSeats);
+                      const needed = Number(r.totalSeats) || 0;
+                      const countMatches = parsedNow.length === needed;
+                      const isSavingThis = String(savingSeatResId) === idKey;
+
+                      return (
+                        <div
+                          key={r.id}
+                          className={`space-y-2.5 rounded-xl border p-3.5 text-xs transition ${
+                            conflicts.length > 0
+                              ? 'border-rose-400 bg-rose-50/50'
+                              : isDirty
+                              ? 'border-blue-400 bg-blue-50/30'
+                              : parsedNow.length > 0 && countMatches
+                              ? 'border-emerald-200 bg-emerald-50/30'
+                              : 'border-slate-200 bg-white'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="rounded-md bg-indigo-100 px-2 py-0.5 font-mono text-[11px] font-black text-indigo-900">
+                                  #{orderNum}
+                                </span>
+                                <span className="rounded bg-slate-900 px-2 py-0.5 font-mono text-[10px] font-bold text-white">
+                                  {r.folio || 'SIN FOLIO'}
+                                </span>
+                                <span className="text-sm font-black text-slate-900">
+                                  {r.holder_name || 'Sin nombre'}
+                                </span>
+                                <span className="rounded-full bg-slate-900 px-2.5 py-0.5 text-[11px] font-extrabold text-white">
+                                  {needed} asiento{needed === 1 ? '' : 's'}
+                                  {Number(r.lap_infants) > 0 ? ` (+${r.lap_infants} p.)` : ''}
+                                </span>
+                                {r.remaining > 0 ? (
+                                  <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+                                    Debe {formatMXN(r.remaining)}
+                                  </span>
+                                ) : (
+                                  <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                                    ✓ Liquidada
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-slate-500">
+                                🗓️ Reservada: {formatDateTimeMX(r.created_at || r.contract_accepted_at) || '—'}
+                                {r.attendeesText ? ` · Viajeros: ${r.attendeesText}` : ''}
+                              </p>
+                              {String(r.client_notes || '').trim() && (
+                                <p className="rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-bold text-amber-950">
+                                  💬 Solicitud cliente: {r.client_notes}
+                                </p>
+                              )}
+                              {String(r.agency_notes || '').trim() && (
+                                <p className="text-[11px] font-semibold text-slate-600">
+                                  📝 Nota agencia: {r.agency_notes}
+                                </p>
+                              )}
+                            </div>
+
+                            {/* Campo de captura rápida + Guardar */}
+                            <div className="w-full space-y-1.5 sm:w-80">
+                              <div className="flex items-center gap-1.5">
+                                <input
+                                  ref={(el) => {
+                                    if (el) seatInputRefs.current[idKey] = el;
+                                    else delete seatInputRefs.current[idKey];
+                                  }}
+                                  type="text"
+                                  value={inputValue}
+                                  onChange={(e) =>
+                                    setSeatAssignDrafts((prev) => ({
+                                      ...prev,
+                                      [idKey]: e.target.value,
+                                    }))
+                                  }
+                                  onKeyDown={async (e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      await saveAssignedSeatsForReservation(r, inputValue);
+                                      const nextRow = filteredSeatAssignList[rowIdx + 1];
+                                      if (nextRow) {
+                                        const nextEl = seatInputRefs.current[String(nextRow.id)];
+                                        if (nextEl) {
+                                          nextEl.focus();
+                                          nextEl.select?.();
+                                        }
+                                      }
+                                    }
+                                  }}
+                                  placeholder="Ej. A1: 23-25 ó A2: 10, 15 y 11"
+                                  className="min-w-0 flex-1 rounded-xl border border-indigo-300 bg-white px-3 py-2 font-mono text-xs font-bold text-slate-900 focus:border-indigo-600 focus:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={isSavingThis || (!isDirty && parsedNow.length === savedSeats.length)}
+                                  onClick={() => saveAssignedSeatsForReservation(r, inputValue)}
+                                  className={`shrink-0 rounded-xl px-3 py-2 text-xs font-extrabold transition disabled:opacity-45 ${
+                                    isDirty
+                                      ? 'bg-indigo-600 text-white hover:bg-indigo-700'
+                                      : 'border border-slate-300 bg-slate-100 text-slate-700'
+                                  }`}
+                                >
+                                  {isSavingThis ? '...' : isDirty ? 'Guardar' : '✓'}
+                                </button>
+                              </div>
+
+                              {/* Retroalimentación instantánea de conteo y duplicados */}
+                              <div className="flex flex-wrap items-center gap-1">
+                                {parsedNow.length > 0 && (
+                                  <span
+                                    className={`rounded-full px-2 py-0.5 text-[10px] font-extrabold ${
+                                      conflicts.length > 0
+                                        ? 'bg-rose-100 text-rose-800'
+                                        : countMatches
+                                        ? 'bg-emerald-100 text-emerald-800'
+                                        : 'bg-amber-100 text-amber-900'
+                                    }`}
+                                  >
+                                    {countMatches
+                                      ? `✓ ${parsedNow.length}/${needed}`
+                                      : `⚠️ ${parsedNow.length} de ${needed} asientos`}
+                                  </span>
+                                )}
+                                {parsedNow.map((sk) => {
+                                  const isDup = conflicts.some((c) => c.seat === sk);
+                                  return (
+                                    <span
+                                      key={sk}
+                                      className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ${
+                                        isDup
+                                          ? 'bg-rose-600 text-white'
+                                          : 'bg-indigo-100 text-indigo-900'
+                                      }`}
+                                    >
+                                      {sk}
+                                    </span>
+                                  );
+                                })}
+                              </div>
+
+                              {conflicts.length > 0 && (
+                                <div className="rounded-lg border border-rose-300 bg-rose-100 px-2.5 py-1 text-[11px] font-bold text-rose-900">
+                                  ⚠️ Repetido:{' '}
+                                  {conflicts
+                                    .map(
+                                      (c) =>
+                                        `${c.seat} (ya en ${c.others
+                                          .map((o) => `${o.holder} ${o.folio}`)
+                                          .join(', ')})`
+                                    )
+                                    .join(' · ')}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {seatAssignmentMeta.dirtyResIds.length > 0 && (
+                  <div className="flex justify-end border-t border-slate-100 pt-3">
+                    <button
+                      type="button"
+                      disabled={savingAllSeats}
+                      onClick={handleSaveAllPendingSeatDrafts}
+                      className="rounded-xl bg-indigo-600 px-5 py-2.5 text-xs font-extrabold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-50"
+                    >
+                      {savingAllSeats
+                        ? 'Guardando todos...'
+                        : `💾 Guardar todos los cambios (${seatAssignmentMeta.dirtyResIds.length})`}
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* ================================================================ */}
+          {/* SUB-VISTA A: ESCÁNER QR Y PASE DE LISTA EN PUERTA                */}
+          {/* ================================================================ */}
+          {boardingSubView === 'checkin' && (
+            <>
           {/* Ficha instantánea del pasajero escaneado o seleccionado */}
           {boardingActiveRes && (() => {
             const bRes = boardingActiveRes;
@@ -8306,34 +9152,102 @@ export default function AgencyPanel({
                     )}
                   </div>
 
-                  {/* NOTAS DE LA AGENCIA (ASIENTOS ASIGNADOS) — DESTACADO Y EDITABLE AL INSTANTE */}
-                  <div className="space-y-2 rounded-2xl border-2 border-indigo-300 bg-indigo-50/70 p-3.5">
+                  {/* 1. ASIENTOS ASIGNADOS (SEPARADOS DE LAS NOTAS DE AGENCIA) */}
+                  {(() => {
+                    const liveParsedCardSeats = parseAssignedSeats(boardingSeatsDraft);
+                    const liveConflictsCard = liveParsedCardSeats
+                      .map((sk) => ({
+                        seat: sk,
+                        others: (seatAssignmentMeta.seatOwners[sk] || []).filter(
+                          (o) => o.id !== String(bRes.id)
+                        ),
+                      }))
+                      .filter((c) => c.others.length > 0);
+                    return (
+                      <div className="space-y-2.5 rounded-2xl border-2 border-indigo-400 bg-indigo-50 p-3.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-black uppercase tracking-wide text-indigo-950">
+                            🪑 Asientos asignados
+                          </span>
+                          {bRes.assignedSeatsDisplay ? (
+                            <span className="rounded-xl bg-indigo-600 px-3 py-1 font-mono text-base font-black text-white shadow-sm">
+                              {bRes.assignedSeatsDisplay}
+                            </span>
+                          ) : (
+                            <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-bold text-amber-900">
+                              Sin asignar todavía
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            type="text"
+                            value={boardingSeatsDraft}
+                            onChange={(e) => setBoardingSeatsDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                saveAssignedSeatsForReservation(bRes, boardingSeatsDraft, {
+                                  fromBoardingCard: true,
+                                });
+                              }
+                            }}
+                            placeholder="Ej. A1: 23-25 ó A2: 10, 15 y 11"
+                            className="min-w-[180px] flex-1 rounded-xl border border-indigo-300 bg-white px-3 py-2 font-mono text-xs font-bold text-slate-900"
+                          />
+                          <button
+                            type="button"
+                            disabled={boardingBusyAction === 'seats'}
+                            onClick={() =>
+                              saveAssignedSeatsForReservation(bRes, boardingSeatsDraft, {
+                                fromBoardingCard: true,
+                              })
+                            }
+                            className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-extrabold text-white hover:bg-indigo-700 disabled:opacity-50"
+                          >
+                            {boardingBusyAction === 'seats' ? 'Guardando...' : '💾 Guardar asientos'}
+                          </button>
+                        </div>
+                        {liveConflictsCard.length > 0 && (
+                          <p className="rounded-lg border border-rose-300 bg-rose-100 px-2.5 py-1 text-[11px] font-bold text-rose-900">
+                            ⚠️ Asiento repetido:{' '}
+                            {liveConflictsCard
+                              .map(
+                                (c) =>
+                                  `${c.seat} (en ${c.others
+                                    .map((o) => `${o.holder} ${o.folio}`)
+                                    .join(', ')})`
+                              )
+                              .join(' · ')}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  {/* 2. NOTAS PRIVADAS DE LA AGENCIA (EDITABLES AL INSTANTE) */}
+                  <div className="space-y-2 rounded-2xl border border-slate-300 bg-slate-50 p-3.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <label className="text-xs font-black uppercase tracking-wide text-indigo-950">
-                        🪑 Asientos asignados / Notas de agencia
+                      <label className="text-xs font-black uppercase tracking-wide text-slate-700">
+                        📝 Notas de agencia
                       </label>
-                      {String(bRes.agency_notes || '').trim() && (
-                        <span className="rounded-full bg-indigo-600 px-2.5 py-0.5 text-[11px] font-extrabold text-white">
-                          {String(bRes.agency_notes).trim().slice(0, 60)}
-                        </span>
-                      )}
                     </div>
                     <textarea
                       rows={2}
                       value={boardingNoteDraft}
                       onChange={(e) => setBoardingNoteDraft(e.target.value)}
-                      placeholder="Ej. Asientos 12, 13 y 14 (pasillo/ventana)..."
-                      className="w-full rounded-xl border border-indigo-300 bg-white px-3 py-2 text-sm font-bold text-slate-900"
+                      placeholder="Avisos internos de agencia (ej. entrega recibo, cambio de viaje, paga en efectivo)..."
+                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-900"
                     />
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-[11px] text-indigo-800">
+                      <span className="text-[11px] text-slate-500">
                         Se guarda directo en la reservación sin esperar a Gmail.
                       </span>
                       <button
                         type="button"
                         disabled={boardingBusyAction === 'note'}
                         onClick={() => handleBoardingSaveNote(bRes)}
-                        className="rounded-xl bg-indigo-600 px-4 py-1.5 text-xs font-extrabold text-white hover:bg-indigo-700 disabled:opacity-50"
+                        className="rounded-xl bg-slate-800 px-4 py-1.5 text-xs font-extrabold text-white hover:bg-slate-900 disabled:opacity-50"
                       >
                         {boardingBusyAction === 'note' ? 'Guardando...' : '💾 Guardar nota'}
                       </button>
@@ -8609,9 +9523,14 @@ export default function AgencyPanel({
                             </span>
                           )}
                         </div>
+                        {r.assignedSeatsDisplay && (
+                          <p className="mt-1 inline-flex items-center gap-1 rounded-md bg-indigo-100 px-2 py-0.5 font-mono text-[11px] font-black text-indigo-900">
+                            🪑 {r.assignedSeatsDisplay}
+                          </p>
+                        )}
                         {String(r.agency_notes || '').trim() && (
-                          <p className="mt-1 font-bold text-indigo-800">
-                            🪑 {r.agency_notes}
+                          <p className="mt-1 text-[11px] font-semibold text-slate-700">
+                            📝 {r.agency_notes}
                           </p>
                         )}
                         {String(r.client_notes || '').trim() && (
@@ -8648,6 +9567,8 @@ export default function AgencyPanel({
               </div>
             )}
           </div>
+            </>
+          )}
         </div>
       )}
 
@@ -9072,6 +9993,16 @@ export default function AgencyPanel({
                   copy: String(excelDetailRes.totalSeats),
                 },
                 { key: 'promo', label: 'Código de viajero', display: excelDetailRes.promo_code_used || 'Ninguno', copy: excelDetailRes.promo_code_used || '' },
+                ...(excelDetailRes.assignedSeatsDisplay
+                  ? [
+                      {
+                        key: 'assigned_seats',
+                        label: 'Asientos asignados',
+                        display: excelDetailRes.assignedSeatsDisplay,
+                        copy: excelDetailRes.assignedSeatsDisplay,
+                      },
+                    ]
+                  : []),
               ].map((item) => (
                 <div
                   key={item.key}
@@ -9977,7 +10908,27 @@ export default function AgencyPanel({
                 </div>
               </div>
 
-              {/* 6. Nombre de contacto, nota del cliente y comentario privado */}
+              {/* 6. Asientos asignados, nombre de contacto, nota del cliente y comentario privado */}
+              <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-3.5">
+                <label className="block text-xs font-bold text-indigo-950">
+                  🪑 Asientos asignados (solo agencia · ej. A1: 23-25 ó A2: 10, 15 y 11)
+                </label>
+                <input
+                  type="text"
+                  placeholder="Ej. A1: 23-25 o A2: 10, 15 y 11"
+                  value={resEditModal.assigned_seats_text || ''}
+                  onChange={(e) =>
+                    setResEditModal((p) => ({ ...p, assigned_seats_text: e.target.value }))
+                  }
+                  className="mt-1 w-full rounded-xl border border-indigo-300 bg-white px-3 py-2 font-mono text-xs font-bold text-slate-900"
+                />
+                {parseAssignedSeats(resEditModal.assigned_seats_text || '').length > 0 && (
+                  <p className="mt-1 text-[11px] font-semibold text-indigo-800">
+                    Interpretado ({parseAssignedSeats(resEditModal.assigned_seats_text || '').length} asiento(s)):{' '}
+                    <strong>{formatAssignedSeatsDisplay(resEditModal.assigned_seats_text || '')}</strong>
+                  </p>
+                )}
+              </div>
               <div className="grid gap-3 sm:grid-cols-2">
                 <div>
                   <label className="block text-xs font-bold text-slate-700">
