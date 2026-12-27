@@ -413,6 +413,422 @@ function buildWhatsAppUrl({ phone, message, mode }) {
   return `https://web.whatsapp.com/send?phone=${fullPhone}&text=${encodedText}`;
 }
 
+
+const BOARDING_LOCAL_KEY = 'tt_boarding_local_v1';
+
+function readLocalBoardedMap() {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(BOARDING_LOCAL_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalBoardedMap(map) {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(BOARDING_LOCAL_KEY, JSON.stringify(map || {}));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function extractFolioFromQrText(rawText) {
+  const str = String(rawText || '').trim();
+  if (!str) return '';
+  try {
+    if (/^https?:\/\//i.test(str)) {
+      const u = new URL(str);
+      const qFolio = u.searchParams.get('folio') || u.searchParams.get('Folio') || '';
+      if (qFolio) return String(qFolio).trim().toUpperCase();
+    }
+  } catch {
+    // ignore URL parse error
+  }
+  const paramMatch = str.match(/[?&]folio=([^&\s#]+)/i);
+  if (paramMatch && paramMatch[1]) {
+    try {
+      return decodeURIComponent(paramMatch[1]).trim().toUpperCase();
+    } catch {
+      return paramMatch[1].trim().toUpperCase();
+    }
+  }
+  const folioMatch = str.match(/\bTT-[A-Z0-9]{2,}(?:-[A-Z0-9]+)*/i);
+  if (folioMatch) return folioMatch[0].toUpperCase();
+  return str.toUpperCase();
+}
+
+function playBoardingBeep(isWarning = false) {
+  if (typeof window === 'undefined') return;
+  try {
+    if (navigator?.vibrate) {
+      navigator.vibrate(isWarning ? [120, 60, 120] : 100);
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = isWarning ? 'sawtooth' : 'sine';
+    osc.frequency.setValueAtTime(isWarning ? 420 : 880, ctx.currentTime);
+    gain.gain.setValueAtTime(0.08, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.16);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.17);
+  } catch {
+    // ignore audio restrictions
+  }
+}
+
+let jsQrLoadPromise = null;
+function ensureJsQrLoaded() {
+  if (typeof window === 'undefined') return Promise.resolve(null);
+  if (typeof window.jsQR === 'function') return Promise.resolve(window.jsQR);
+  if (jsQrLoadPromise) return jsQrLoadPromise;
+
+  jsQrLoadPromise = new Promise((resolve) => {
+    const existing = document.querySelector('script[data-tt-jsqr="1"]');
+    if (existing) {
+      existing.addEventListener('load', () => resolve(window.jsQR || null), { once: true });
+      existing.addEventListener('error', () => resolve(null), { once: true });
+      window.setTimeout(() => resolve(window.jsQR || null), 6000);
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = 'https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js';
+    script.async = true;
+    script.setAttribute('data-tt-jsqr', '1');
+    script.onload = () => resolve(window.jsQR || null);
+    script.onerror = () => resolve(null);
+    document.head.appendChild(script);
+    window.setTimeout(() => resolve(window.jsQR || null), 6000);
+  });
+  return jsQrLoadPromise;
+}
+
+function BoardingQrScanner({ active, paused, onDetect, onClose }) {
+  const videoRef = useRef(null);
+  const canvasRef = useRef(null);
+  const streamRef = useRef(null);
+  const timerRef = useRef(null);
+  const lastScanRef = useRef({ text: '', at: 0 });
+  const pausedRef = useRef(paused);
+  const onDetectRef = useRef(onDetect);
+  pausedRef.current = paused;
+  onDetectRef.current = onDetect;
+
+  const [camStatus, setCamStatus] = useState('starting'); // 'starting' | 'ready' | 'error'
+  const [camError, setCamError] = useState('');
+  const [engineLabel, setEngineLabel] = useState('');
+  const [torchSupported, setTorchSupported] = useState(false);
+  const [torchOn, setTorchOn] = useState(false);
+
+  const stopCamera = () => {
+    if (timerRef.current) {
+      window.clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          // ignore
+        }
+      });
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      try {
+        videoRef.current.srcObject = null;
+      } catch {
+        // ignore
+      }
+    }
+    setTorchOn(false);
+    setTorchSupported(false);
+  };
+
+  useEffect(() => {
+    if (!active) {
+      stopCamera();
+      return undefined;
+    }
+
+    let cancelled = false;
+
+    const startCamera = async () => {
+      setCamStatus('starting');
+      setCamError('');
+
+      if (!navigator?.mediaDevices?.getUserMedia) {
+        setCamStatus('error');
+        setCamError(
+          'Este navegador no permite abrir la cámara. Usa Chrome o Safari en HTTPS, o busca al viajero por nombre/folio abajo.'
+        );
+        return;
+      }
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
+          audio: false,
+        });
+
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+
+        streamRef.current = stream;
+        const video = videoRef.current;
+        if (video) {
+          video.srcObject = stream;
+          video.setAttribute('playsinline', 'true');
+          video.muted = true;
+          await video.play().catch(() => {});
+        }
+
+        const track = stream.getVideoTracks()[0];
+        const caps = track?.getCapabilities ? track.getCapabilities() : null;
+        if (caps && caps.torch) {
+          setTorchSupported(true);
+        }
+
+        // 1. Intentar BarcodeDetector nativo (Android Chrome) y caer en jsQR (iPhone Safari / otros)
+        let nativeDetector = null;
+        if (typeof window !== 'undefined' && 'BarcodeDetector' in window) {
+          try {
+            nativeDetector = new window.BarcodeDetector({ formats: ['qr_code'] });
+          } catch {
+            nativeDetector = null;
+          }
+        }
+
+        let jsQrFn = null;
+        if (!nativeDetector) {
+          jsQrFn = await ensureJsQrLoaded();
+        }
+
+        if (cancelled) return;
+
+        if (!nativeDetector && !jsQrFn) {
+          setCamStatus('error');
+          setCamError(
+            'La cámara abrió, pero no se pudo cargar el lector de QR sin conexión. Verifica tu internet o busca por folio/nombre abajo.'
+          );
+          return;
+        }
+
+        setEngineLabel(nativeDetector ? 'Lector nativo rápido' : 'Lector QR compatible');
+        setCamStatus('ready');
+
+        let scanningFrame = false;
+        timerRef.current = window.setInterval(async () => {
+          if (cancelled || pausedRef.current || scanningFrame) return;
+          const vid = videoRef.current;
+          if (!vid || vid.readyState < 2 || !vid.videoWidth || !vid.videoHeight) return;
+          scanningFrame = true;
+          try {
+            let detectedText = '';
+            if (nativeDetector) {
+              try {
+                const codes = await nativeDetector.detect(vid);
+                if (Array.isArray(codes) && codes.length > 0 && codes[0]?.rawValue) {
+                  detectedText = String(codes[0].rawValue);
+                }
+              } catch {
+                // Si falla el nativo, intentar jsQR
+                if (!jsQrFn) jsQrFn = await ensureJsQrLoaded();
+              }
+            }
+
+            if (!detectedText && jsQrFn) {
+              const canvas = canvasRef.current;
+              if (canvas) {
+                const maxW = 640;
+                const scale = Math.min(1, maxW / vid.videoWidth);
+                const w = Math.max(1, Math.round(vid.videoWidth * scale));
+                const h = Math.max(1, Math.round(vid.videoHeight * scale));
+                if (canvas.width !== w) canvas.width = w;
+                if (canvas.height !== h) canvas.height = h;
+                const ctx = canvas.getContext('2d', { willReadFrequently: true });
+                if (ctx) {
+                  ctx.drawImage(vid, 0, 0, w, h);
+                  const imgData = ctx.getImageData(0, 0, w, h);
+                  const code = jsQrFn(imgData.data, w, h, { inversionAttempts: 'dontInvert' });
+                  if (code?.data) {
+                    detectedText = String(code.data);
+                  }
+                }
+              }
+            }
+
+            if (detectedText) {
+              const now = Date.now();
+              if (
+                lastScanRef.current.text === detectedText &&
+                now - lastScanRef.current.at < 2000
+              ) {
+                return;
+              }
+              lastScanRef.current = { text: detectedText, at: now };
+              onDetectRef.current?.(detectedText);
+            }
+          } finally {
+            scanningFrame = false;
+          }
+        }, 180);
+      } catch (err) {
+        if (cancelled) return;
+        setCamStatus('error');
+        const msg = String(err?.name || err?.message || '');
+        if (msg.toLowerCase().includes('notallowed') || msg.toLowerCase().includes('permission')) {
+          setCamError(
+            'Permiso de cámara denegado. Permite el acceso a la cámara en tu navegador (ícono del candado junto a la dirección) y vuelve a intentarlo.'
+          );
+        } else {
+          setCamError(`No se pudo iniciar la cámara: ${err?.message || 'verifica permisos.'}`);
+        }
+      }
+    };
+
+    startCamera();
+
+    return () => {
+      cancelled = true;
+      stopCamera();
+    };
+  }, [active]);
+
+  const handleToggleTorch = async () => {
+    const track = streamRef.current?.getVideoTracks?.()[0];
+    if (!track) return;
+    const next = !torchOn;
+    try {
+      await track.applyConstraints({ advanced: [{ torch: next }] });
+      setTorchOn(next);
+    } catch {
+      // ignore unsupported torch error
+    }
+  };
+
+  if (!active) return null;
+
+  return (
+    <div className="space-y-2 rounded-2xl border-2 border-slate-900 bg-slate-950 p-3 text-white shadow-lg">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex items-center gap-2">
+          <span
+            className="inline-block h-2.5 w-2.5 rounded-full"
+            style={{
+              backgroundColor:
+                camStatus === 'error'
+                  ? '#f43f5e'
+                  : paused
+                  ? '#f59e0b'
+                  : camStatus === 'ready'
+                  ? '#10b981'
+                  : '#60a5fa',
+            }}
+          />
+          <span className="font-bold">
+            {camStatus === 'error'
+              ? 'Error de cámara'
+              : paused
+              ? 'Escáner en pausa (revisando pase)'
+              : camStatus === 'ready'
+              ? 'Apunta al código QR del pase'
+              : 'Iniciando cámara...'}
+          </span>
+          {engineLabel && camStatus === 'ready' && !paused && (
+            <span className="hidden rounded-full bg-white/10 px-2 py-0.5 text-[10px] text-slate-300 sm:inline">
+              {engineLabel}
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-1.5">
+          {torchSupported && (
+            <button
+              type="button"
+              onClick={handleToggleTorch}
+              className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition ${
+                torchOn
+                  ? 'bg-amber-400 text-slate-950'
+                  : 'bg-white/15 text-white hover:bg-white/25'
+              }`}
+            >
+              {torchOn ? '🔦 Linterna ON' : '🔦 Linterna'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg bg-white/15 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-white/25"
+          >
+            Apagar cámara
+          </button>
+        </div>
+      </div>
+
+      {camStatus === 'error' ? (
+        <div className="rounded-xl bg-rose-950/70 p-3 text-xs text-rose-100">{camError}</div>
+      ) : (
+        <div
+          className="relative overflow-hidden rounded-xl bg-black"
+          style={{ maxHeight: paused ? '110px' : '290px', transition: 'max-height 0.2s ease' }}
+        >
+          <video
+            ref={videoRef}
+            playsInline
+            muted
+            autoPlay
+            className="h-full w-full object-cover"
+            style={{ maxHeight: paused ? '110px' : '290px', opacity: paused ? 0.35 : 1 }}
+          />
+          <canvas ref={canvasRef} style={{ display: 'none' }} />
+          {!paused && camStatus === 'ready' && (
+            <div
+              className="pointer-events-none"
+              style={{
+                position: 'absolute',
+                inset: 0,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <div
+                style={{
+                  width: '185px',
+                  height: '185px',
+                  border: '3px solid #34d399',
+                  borderRadius: '18px',
+                  boxShadow: '0 0 0 9999px rgba(0, 0, 0, 0.38)',
+                }}
+              />
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 const AGENCY_DRAFT_KEY = 'tt_agency_draft_v1';
 const AGENCY_DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -455,7 +871,7 @@ export default function AgencyPanel({
   const tourFormRef = useRef(null);
   const [savedAgencyDraft] = useState(() => readAgencyDraft());
   const [activeTab, setActiveTab] = useState(() => {
-    const validTabs = ['pending', 'all', 'excel', 'tours', 'media', 'promos'];
+    const validTabs = ['pending', 'boarding', 'all', 'excel', 'tours', 'media', 'promos'];
     return savedAgencyDraft && validTabs.includes(savedAgencyDraft.activeTab)
       ? savedAgencyDraft.activeTab
       : 'pending';
@@ -669,6 +1085,21 @@ export default function AgencyPanel({
   const [manualBookingModal, setManualBookingModal] = useState(null);
   const [transferModal, setTransferModal] = useState(null);
   const [waGroupModal, setWaGroupModal] = useState(null);
+
+  // Modo Abordaje (escáner QR en puerta, notas de asientos y cobro rápido sin sincronizar Gmail)
+  const [boardingTourId, setBoardingTourId] = useState('');
+  const [boardingDateId, setBoardingDateId] = useState('');
+  const [boardingScannerOpen, setBoardingScannerOpen] = useState(false);
+  const [boardingManualInput, setBoardingManualInput] = useState('');
+  const [boardingFilter, setBoardingFilter] = useState('ALL'); // 'ALL' | 'PENDING' | 'BALANCE' | 'BOARDED'
+  const [boardingListQuery, setBoardingListQuery] = useState('');
+  const [boardingActiveResId, setBoardingActiveResId] = useState(null);
+  const [boardingScanAlert, setBoardingScanAlert] = useState(null); // { type, message }
+  const [boardingNoteDraft, setBoardingNoteDraft] = useState('');
+  const [boardingPayDraft, setBoardingPayDraft] = useState('');
+  const [boardingBusyAction, setBoardingBusyAction] = useState('');
+  const [boardingLocalFeedback, setBoardingLocalFeedback] = useState('');
+  const [localBoardedMap, setLocalBoardedMap] = useState(() => readLocalBoardedMap());
 
   // Wrappers de navegación con History API real (cada apertura crea una entrada genuina)
   const openPreviewModal = (nextModal) => {
@@ -3665,6 +4096,394 @@ export default function AgencyPanel({
     return enrichedReservations.find((r) => String(r.id) === String(excelDetailId)) || null;
   }, [enrichedReservations, excelDetailId]);
 
+  // ============================================================================
+  // LÓGICA DE MODO ABORDAJE (QR + NOTAS DE ASIENTOS + COBRO RÁPIDO SIN GMAIL)
+  // ============================================================================
+  const getEffectiveBoardedAt = (resObj) => {
+    if (!resObj) return null;
+    const key = String(resObj.id);
+    if (Object.prototype.hasOwnProperty.call(localBoardedMap, key)) {
+      return localBoardedMap[key] || null;
+    }
+    return resObj.boarded_at || null;
+  };
+
+  // Auto-seleccionar el viaje/fecha más próximo a hoy al abrir Abordaje por primera vez
+  useEffect(() => {
+    if (activeTab !== 'boarding') {
+      setBoardingScannerOpen(false);
+      return;
+    }
+    if (boardingTourId) return;
+
+    const todayISO = getLocalTodayISO();
+    const activeDatesSorted = [...tourDates]
+      .filter((d) => d.is_active !== false && d.departure_date)
+      .sort((a, b) => String(a.departure_date).localeCompare(String(b.departure_date)));
+
+    const upcoming =
+      activeDatesSorted.find((d) => String(d.departure_date).slice(0, 10) >= todayISO) ||
+      activeDatesSorted[activeDatesSorted.length - 1] ||
+      null;
+
+    if (upcoming) {
+      setBoardingTourId(String(upcoming.tour_id));
+      setBoardingDateId(String(upcoming.id));
+    } else if (activeToursList.length > 0) {
+      setBoardingTourId(String(activeToursList[0].id));
+      setBoardingDateId('ALL');
+    } else if (orderedTours.length > 0) {
+      setBoardingTourId(String(orderedTours[0].id));
+      setBoardingDateId('ALL');
+    }
+  }, [activeTab, boardingTourId, tourDates, activeToursList, orderedTours]);
+
+  const boardingDatesForTour = useMemo(() => {
+    if (!boardingTourId) return [];
+    return tourDates
+      .filter((d) => String(d.tour_id) === String(boardingTourId))
+      .sort((a, b) => String(a.departure_date || '').localeCompare(String(b.departure_date || '')));
+  }, [tourDates, boardingTourId]);
+
+  const boardingSelectedDateObj = useMemo(() => {
+    if (!boardingDateId || boardingDateId === 'ALL') return null;
+    return boardingDatesForTour.find((d) => String(d.id) === String(boardingDateId)) || null;
+  }, [boardingDatesForTour, boardingDateId]);
+
+  const boardingTripReservations = useMemo(() => {
+    if (!boardingTourId) return [];
+    const targetDateISO = String(boardingSelectedDateObj?.departure_date || '').slice(0, 10);
+    return enrichedReservations.filter((r) => {
+      if (r.isAbandonedClipDraft) return false;
+      const st = normalizeStatus(r.status);
+      if (st === 'cancelada' || st === 'cancelled' || st === 'rechazada') return false;
+      if (boardingSelectedDateObj) {
+        if (r.tour_date_id && String(r.tour_date_id) === String(boardingSelectedDateObj.id)) {
+          return true;
+        }
+        return (
+          String(r.tour_id) === String(boardingTourId) &&
+          targetDateISO &&
+          String(r.departureDate || '').slice(0, 10) === targetDateISO
+        );
+      }
+      return String(r.tour_id) === String(boardingTourId);
+    });
+  }, [enrichedReservations, boardingTourId, boardingSelectedDateObj]);
+
+  const boardingStats = useMemo(() => {
+    let totalSeats = 0;
+    let boardedSeats = 0;
+    let boardedResCount = 0;
+    let pendingBalanceTotal = 0;
+    let balanceResCount = 0;
+
+    boardingTripReservations.forEach((r) => {
+      const seats = Number(r.totalSeats) || 0;
+      totalSeats += seats;
+      if (getEffectiveBoardedAt(r)) {
+        boardedSeats += seats;
+        boardedResCount += 1;
+      }
+      if (r.remaining > 0) {
+        pendingBalanceTotal += r.remaining;
+        balanceResCount += 1;
+      }
+    });
+
+    return {
+      totalRes: boardingTripReservations.length,
+      boardedResCount,
+      totalSeats,
+      boardedSeats,
+      missingSeats: Math.max(0, totalSeats - boardedSeats),
+      pendingBalanceTotal,
+      balanceResCount,
+    };
+  }, [boardingTripReservations, localBoardedMap]);
+
+  const filteredBoardingList = useMemo(() => {
+    const q = normalizeSearchText(boardingListQuery);
+    return boardingTripReservations.filter((r) => {
+      const isBoarded = Boolean(getEffectiveBoardedAt(r));
+      if (boardingFilter === 'PENDING' && isBoarded) return false;
+      if (boardingFilter === 'BOARDED' && !isBoarded) return false;
+      if (boardingFilter === 'BALANCE' && r.remaining <= 0) return false;
+      if (!q) return true;
+      const hay = normalizeSearchText(
+        [
+          r.folio,
+          r.holder_name,
+          r.contact_name,
+          r.computedContactName,
+          r.phone,
+          r.attendeesText,
+          r.agency_notes,
+          r.client_notes,
+        ]
+          .filter(Boolean)
+          .join(' ')
+      );
+      return hay.includes(q);
+    });
+  }, [boardingTripReservations, boardingFilter, boardingListQuery, localBoardedMap]);
+
+  const boardingActiveRes = useMemo(() => {
+    if (!boardingActiveResId) return null;
+    return (
+      enrichedReservations.find((r) => String(r.id) === String(boardingActiveResId)) || null
+    );
+  }, [enrichedReservations, boardingActiveResId]);
+
+  const openBoardingPassenger = (resObj, fromScan = false) => {
+    if (!resObj) return;
+    setBoardingActiveResId(resObj.id);
+    setBoardingNoteDraft(String(resObj.agency_notes || ''));
+    setBoardingPayDraft(resObj.remaining > 0 ? String(resObj.remaining) : '');
+    setBoardingLocalFeedback('');
+
+    if (fromScan) {
+      const isInSelectedTrip = boardingTripReservations.some(
+        (item) => String(item.id) === String(resObj.id)
+      );
+      const st = normalizeStatus(resObj.status);
+      const isCancelled = st === 'cancelada' || st === 'cancelled' || st === 'rechazada';
+      const alreadyBoarded = Boolean(getEffectiveBoardedAt(resObj));
+      const warn = !isInSelectedTrip || isCancelled || alreadyBoarded || resObj.remaining > 0;
+      playBoardingBeep(warn);
+
+      if (isCancelled) {
+        setBoardingScanAlert({
+          type: 'error',
+          message: `⚠️ Reservación ${resObj.folio} está marcada como CANCELADA.`,
+        });
+      } else if (!isInSelectedTrip && boardingTourId) {
+        setBoardingScanAlert({
+          type: 'error',
+          message: `⚠️ ATENCIÓN: ${resObj.folio} corresponde a OTRO viaje o fecha (${resObj.tourTitle}${resObj.departureDate ? ` · ${formatDateDMY(resObj.departureDate)}` : ''}).`,
+        });
+      } else if (alreadyBoarded) {
+        setBoardingScanAlert({
+          type: 'warning',
+          message: `ℹ️ Este pase (${resObj.folio}) YA FUE ABORDADO el ${formatDateTimeMX(getEffectiveBoardedAt(resObj))}.`,
+        });
+      } else {
+        setBoardingScanAlert(null);
+      }
+    } else {
+      setBoardingScanAlert(null);
+    }
+  };
+
+  const handleBoardingQrDetected = (rawText) => {
+    const folio = extractFolioFromQrText(rawText);
+    if (!folio) {
+      playBoardingBeep(true);
+      setBoardingScanAlert({
+        type: 'error',
+        message: 'No se reconoció un folio válido en el código QR escaneado.',
+      });
+      return;
+    }
+
+    const matched = enrichedReservations.find(
+      (r) => String(r.folio || '').trim().toUpperCase() === folio
+    );
+    if (!matched) {
+      playBoardingBeep(true);
+      setBoardingActiveResId(null);
+      setBoardingScanAlert({
+        type: 'error',
+        message: `❌ No se encontró ninguna reservación con el folio "${folio}".`,
+      });
+      return;
+    }
+
+    openBoardingPassenger(matched, true);
+  };
+
+  const handleBoardingManualLookup = (e) => {
+    e.preventDefault();
+    const q = normalizeSearchText(boardingManualInput);
+    if (!q) return;
+    const exactFolio = extractFolioFromQrText(boardingManualInput);
+    const byFolio = enrichedReservations.find(
+      (r) => String(r.folio || '').trim().toUpperCase() === exactFolio
+    );
+    if (byFolio) {
+      setBoardingManualInput('');
+      openBoardingPassenger(byFolio, true);
+      return;
+    }
+    const byText =
+      boardingTripReservations.find((r) =>
+        normalizeSearchText(`${r.folio} ${r.holder_name} ${r.contact_name} ${r.attendeesText}`).includes(q)
+      ) ||
+      enrichedReservations.find((r) =>
+        normalizeSearchText(`${r.folio} ${r.holder_name} ${r.contact_name}`).includes(q)
+      );
+
+    if (byText) {
+      setBoardingManualInput('');
+      openBoardingPassenger(byText, true);
+    } else {
+      playBoardingBeep(true);
+      setBoardingScanAlert({
+        type: 'error',
+        message: `No se encontró ninguna reservación que coincida con "${boardingManualInput.trim()}".`,
+      });
+    }
+  };
+
+  // Guardar nota de agencia en Modo Abordaje (sin tocar Gmail para máxima velocidad)
+  const handleBoardingSaveNote = async (resObj) => {
+    if (!resObj) return;
+    setBoardingBusyAction('note');
+    setBoardingLocalFeedback('');
+    try {
+      const cleanNote = String(boardingNoteDraft || '');
+      const { error } = await supabase
+        .from('reservations')
+        .update({ agency_notes: cleanNote })
+        .eq('id', resObj.id);
+      if (error) throw error;
+
+      setManualEdits((prev) => {
+        const copy = { ...prev };
+        delete copy[resObj.id];
+        return copy;
+      });
+      setBoardingLocalFeedback('✓ Nota de agencia (asientos) guardada.');
+      await onRefreshAll?.();
+    } catch (err) {
+      setBoardingLocalFeedback(`Error al guardar nota: ${err?.message || 'intenta de nuevo.'}`);
+    } finally {
+      setBoardingBusyAction('');
+    }
+  };
+
+  // Registrar abono / liquidación al momento en Modo Abordaje (OMITE Google Contacts por velocidad)
+  const handleBoardingQuickPayment = async (resObj, { alsoBoard = false } = {}) => {
+    if (!resObj) return;
+    const rawNum = Math.round((Number(boardingPayDraft) || 0) * 100) / 100;
+    if (!Number.isFinite(rawNum) || rawNum <= 0) {
+      setBoardingLocalFeedback('Ingresa un monto mayor a $0 para registrar el abono.');
+      return;
+    }
+
+    setBoardingBusyAction('pay');
+    setBoardingLocalFeedback('');
+    try {
+      const { error: payErr } = await supabase.from('reservation_payments').insert([
+        {
+          reservation_id: resObj.id,
+          reported_amount: rawNum,
+          confirmed_amount: rawNum,
+          receipt_url: '',
+          payment_type: 'abono',
+          status: 'confirmed',
+        },
+      ]);
+      if (payErr) throw payErr;
+
+      const nextPaid = Math.round(((Number(resObj.effectivePaid) || 0) + rawNum) * 100) / 100;
+      const nextFinStatus = computeFinancialStatus(resObj.finalTotal, nextPaid);
+      const nextStatus = nextFinStatus === 'Liquidada' ? 'liquidada' : 'confirmada';
+
+      const updateFields = {
+        total_paid: nextPaid,
+        financial_status: nextFinStatus,
+        status: nextStatus,
+        reviewed_by_agency: true,
+      };
+      if (String(boardingNoteDraft || '') !== String(resObj.agency_notes || '')) {
+        updateFields.agency_notes = String(boardingNoteDraft || '');
+      }
+
+      const { error: resErr } = await supabase
+        .from('reservations')
+        .update(updateFields)
+        .eq('id', resObj.id);
+      if (resErr) throw resErr;
+
+      setManualEdits((prev) => {
+        const copy = { ...prev };
+        delete copy[resObj.id];
+        return copy;
+      });
+
+      const nextRem = Math.max(0, Math.round((resObj.finalTotal - nextPaid) * 100) / 100);
+      setBoardingPayDraft(nextRem > 0 ? String(nextRem) : '');
+
+      if (alsoBoard) {
+        await handleBoardingToggleBoarded(resObj, true, { skipRefresh: true });
+      }
+
+      setBoardingLocalFeedback(
+        nextRem === 0
+          ? `✓ ¡Pago de ${formatMXN(rawNum)} aplicado! Reservación LIQUIDADA${alsoBoard ? ' y marcada como ABORDADA' : ''}.`
+          : `✓ Abono de ${formatMXN(rawNum)} aplicado. Nuevo saldo restante: ${formatMXN(nextRem)}.`
+      );
+      await onRefreshAll?.();
+    } catch (err) {
+      setBoardingLocalFeedback(`Error al registrar el abono: ${err?.message || 'intenta de nuevo.'}`);
+    } finally {
+      setBoardingBusyAction('');
+    }
+  };
+
+  // Marcar / desmarcar abordado (guarda en Supabase boarded_at y cae en localStorage si aún no se corre el SQL)
+  const handleBoardingToggleBoarded = async (resObj, forceValue = null, { skipRefresh = false } = {}) => {
+    if (!resObj) return;
+    const currentlyBoarded = Boolean(getEffectiveBoardedAt(resObj));
+    const nextBoarded = forceValue !== null ? Boolean(forceValue) : !currentlyBoarded;
+    const nextIso = nextBoarded ? new Date().toISOString() : null;
+
+    setBoardingBusyAction('board');
+    try {
+      const { error } = await supabase
+        .from('reservations')
+        .update({ boarded_at: nextIso })
+        .eq('id', resObj.id);
+
+      if (error) {
+        // Respaldo automático en localStorage si aún no se agrega la columna boarded_at en Supabase
+        setLocalBoardedMap((prev) => {
+          const next = { ...prev, [String(resObj.id)]: nextIso };
+          writeLocalBoardedMap(next);
+          return next;
+        });
+        setBoardingLocalFeedback(
+          nextBoarded
+            ? '✓ Marcado como ABORDADO en este dispositivo.'
+            : 'Abordaje desmarcado en este dispositivo.'
+        );
+      } else {
+        setLocalBoardedMap((prev) => {
+          if (!Object.prototype.hasOwnProperty.call(prev, String(resObj.id))) return prev;
+          const next = { ...prev };
+          delete next[String(resObj.id)];
+          writeLocalBoardedMap(next);
+          return next;
+        });
+        setBoardingLocalFeedback(
+          nextBoarded ? '✓ Viajero marcado como ABORDADO.' : 'Abordaje desmarcado.'
+        );
+        if (!skipRefresh) {
+          await onRefreshAll?.();
+        }
+      }
+    } catch {
+      setLocalBoardedMap((prev) => {
+        const next = { ...prev, [String(resObj.id)]: nextIso };
+        writeLocalBoardedMap(next);
+        return next;
+      });
+    } finally {
+      setBoardingBusyAction('');
+    }
+  };
+
   const copyQuickText = async (value, key, label = '') => {
     clearMessages();
     const text = String(value ?? '');
@@ -4468,6 +5287,18 @@ export default function AgencyPanel({
             >
               {pendingReservations.length}
             </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => switchAgencyTab('boarding')}
+            className={`rounded-xl px-4 py-2 text-xs font-bold transition ${
+              activeTab === 'boarding'
+                ? 'bg-emerald-600 text-white shadow-sm'
+                : 'border border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+            }`}
+          >
+            📷 Modo Abordaje
           </button>
 
           <button
@@ -7199,6 +8030,617 @@ export default function AgencyPanel({
                             Eliminar
                           </button>
                         </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Vista: Modo Abordaje (Escáner QR, notas de asientos y cobro rápido al abordar) */}
+      {activeTab === 'boarding' && (
+        <div className="space-y-4">
+          {/* Selector de viaje/fecha + botón de cámara + búsqueda rápida por folio */}
+          <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-base font-black text-slate-900">
+                  📷 Modo Abordaje en Puerta
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Escanea los códigos QR de los pases para ver asientos anotados, registrar abonos al instante (sin esperar a Gmail) y pasar lista.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setBoardingScanAlert(null);
+                  setBoardingLocalFeedback('');
+                  if (boardingScannerOpen) {
+                    setBoardingScannerOpen(false);
+                  } else {
+                    setBoardingActiveResId(null);
+                    setBoardingScannerOpen(true);
+                  }
+                }}
+                className={`rounded-xl px-4 py-2.5 text-xs font-extrabold shadow-sm transition ${
+                  boardingScannerOpen
+                    ? 'bg-slate-900 text-white hover:bg-slate-800'
+                    : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                }`}
+              >
+                {boardingScannerOpen ? '✕ Cerrar escáner' : '📷 Abrir cámara QR'}
+              </button>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label className="block text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                  Viaje a abordar
+                </label>
+                <select
+                  value={boardingTourId}
+                  onChange={(e) => {
+                    const nextTid = e.target.value;
+                    setBoardingTourId(nextTid);
+                    const nextDates = tourDates
+                      .filter((d) => String(d.tour_id) === String(nextTid))
+                      .sort((a, b) =>
+                        String(a.departure_date || '').localeCompare(String(b.departure_date || ''))
+                      );
+                    const todayISO = getLocalTodayISO();
+                    const pick =
+                      nextDates.find(
+                        (d) =>
+                          d.is_active !== false &&
+                          String(d.departure_date || '').slice(0, 10) >= todayISO
+                      ) ||
+                      nextDates[0] ||
+                      null;
+                    setBoardingDateId(pick ? String(pick.id) : 'ALL');
+                    setBoardingActiveResId(null);
+                    setBoardingScanAlert(null);
+                  }}
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold"
+                >
+                  <option value="">Selecciona un viaje...</option>
+                  {activeToursList.length > 0 && (
+                    <optgroup label="Tours activos">
+                      {activeToursList.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.title}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {archivedToursList.length > 0 && (
+                    <optgroup label="Tours archivados">
+                      {archivedToursList.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.title} (Archivado)
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                  Fecha de salida
+                </label>
+                <select
+                  value={boardingDateId}
+                  onChange={(e) => {
+                    setBoardingDateId(e.target.value);
+                    setBoardingActiveResId(null);
+                    setBoardingScanAlert(null);
+                  }}
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold"
+                >
+                  <option value="ALL">Todas las fechas del tour</option>
+                  {boardingDatesForTour.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {formatDateDMY(d.departure_date)}
+                      {d.departure_time ? ` · ${d.departure_time}` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {/* Escáner de cámara QR integrado */}
+            <BoardingQrScanner
+              active={boardingScannerOpen}
+              paused={Boolean(boardingActiveRes)}
+              onDetect={handleBoardingQrDetected}
+              onClose={() => setBoardingScannerOpen(false)}
+            />
+
+            {/* Buscador manual rápido de folio (respaldo si alguien no trae QR) */}
+            <form onSubmit={handleBoardingManualLookup} className="flex flex-wrap gap-2">
+              <input
+                type="text"
+                value={boardingManualInput}
+                onChange={(e) => setBoardingManualInput(e.target.value)}
+                placeholder="Escribir folio (ej. TT-2026-...) o nombre y presionar Buscar..."
+                className="min-w-[200px] flex-1 rounded-xl border border-slate-300 px-3.5 py-2 text-xs font-semibold"
+              />
+              <button
+                type="submit"
+                className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-extrabold text-white hover:bg-blue-700"
+              >
+                Buscar pase
+              </button>
+            </form>
+
+            {boardingScanAlert && (
+              <div
+                className={`rounded-xl border-2 px-4 py-3 text-xs font-extrabold ${
+                  boardingScanAlert.type === 'error'
+                    ? 'border-rose-400 bg-rose-50 text-rose-900'
+                    : 'border-amber-400 bg-amber-50 text-amber-950'
+                }`}
+              >
+                {boardingScanAlert.message}
+              </div>
+            )}
+          </div>
+
+          {/* Ficha instantánea del pasajero escaneado o seleccionado */}
+          {boardingActiveRes && (() => {
+            const bRes = boardingActiveRes;
+            const bBoardedAt = getEffectiveBoardedAt(bRes);
+            const bInTrip = boardingTripReservations.some((x) => String(x.id) === String(bRes.id));
+            const bStatusNorm = normalizeStatus(bRes.status);
+            const bCancelled =
+              bStatusNorm === 'cancelada' || bStatusNorm === 'cancelled' || bStatusNorm === 'rechazada';
+            const bRemaining = bRes.remaining;
+            const bAdults = bRes.adult_seats ?? bRes.totalSeats;
+            const bChildren = bRes.child_seats ?? 0;
+            const bInfants = bRes.lap_infants ?? 0;
+            const bAttendees = Array.isArray(bRes.attendee_names)
+              ? bRes.attendee_names.filter(Boolean)
+              : String(bRes.attendee_names || '')
+                  .split(',')
+                  .map((s) => s.trim())
+                  .filter(Boolean);
+            const bBannerStyle = bCancelled || (!bInTrip && boardingTourId)
+              ? 'border-rose-500 bg-rose-600 text-white'
+              : bRemaining > 0
+              ? 'border-amber-500 bg-amber-500 text-slate-950'
+              : 'border-emerald-600 bg-emerald-600 text-white';
+
+            return (
+              <div className="overflow-hidden rounded-2xl border-2 border-slate-900 bg-white shadow-xl">
+                {/* Semáforo superior */}
+                <div className={`flex flex-wrap items-center justify-between gap-2 px-4 py-3 ${bBannerStyle}`}>
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-black">
+                    <span className="rounded bg-black/20 px-2 py-0.5 font-mono">
+                      {bRes.folio || 'SIN FOLIO'}
+                    </span>
+                    <span>
+                      {bCancelled
+                        ? '❌ CANCELADA'
+                        : !bInTrip && boardingTourId
+                        ? '⚠️ OTRO VIAJE / FECHA'
+                        : bRemaining > 0
+                        ? `⚠️ SALDO PENDIENTE: ${formatMXN(bRemaining)}`
+                        : '✓ LIQUIDADA · LISTO PARA ABORDAR'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {bBoardedAt && (
+                      <span className="rounded-full bg-white/95 px-2.5 py-0.5 text-[11px] font-black text-emerald-800">
+                        ✓ ABORDADO
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBoardingActiveResId(null);
+                        setBoardingScanAlert(null);
+                        setBoardingLocalFeedback('');
+                      }}
+                      className="rounded-lg bg-black/25 px-2.5 py-1 text-[11px] font-extrabold text-white hover:bg-black/40"
+                    >
+                      Cerrar
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-4 p-4 sm:p-5">
+                  {/* Titular, lugares y contacto */}
+                  <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-3">
+                    <div>
+                      <h4 className="text-xl font-black text-slate-900">
+                        {bRes.holder_name || 'Sin nombre'}
+                      </h4>
+                      <p className="text-xs font-semibold text-slate-600">
+                        {bRes.tourTitle}
+                        {bRes.departureDate ? ` · ${formatDateDMY(bRes.departureDate)}` : ''}
+                      </p>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs">
+                        <span className="rounded-lg bg-slate-900 px-2.5 py-1 font-extrabold text-white">
+                          {bRes.totalSeats} asiento{bRes.totalSeats === 1 ? '' : 's'} ({bAdults} ad.
+                          {bChildren > 0 ? `, ${bChildren} niño` : ''})
+                        </span>
+                        {bInfants > 0 && (
+                          <span className="rounded-lg bg-amber-100 px-2.5 py-1 font-bold text-amber-900">
+                            +{bInfants} en piernas
+                          </span>
+                        )}
+                        <span className="rounded-lg bg-slate-100 px-2.5 py-1 font-bold text-slate-700">
+                          Abonado: {formatMXN(bRes.effectivePaid)} / {formatMXN(bRes.finalTotal)}
+                        </span>
+                      </div>
+                    </div>
+
+                    {bRes.phone && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <a
+                          href={`tel:${String(bRes.phone).replace(/\D/g, '')}`}
+                          className="rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-800 hover:bg-slate-100"
+                        >
+                          📞 Llamar
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            triggerClientNotification({
+                              phone: bRes.phone,
+                              email: '',
+                              subject: '',
+                              message: `Hola ${bRes.holder_name || ''}, te saludamos de ${BRAND_INFO.agencyName}. Ya estamos en el punto de abordaje para tu viaje ${bRes.tourTitle}.`,
+                              channel: 'whatsapp',
+                            })
+                          }
+                          className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-700"
+                        >
+                          WhatsApp
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* NOTAS DE LA AGENCIA (ASIENTOS ASIGNADOS) — DESTACADO Y EDITABLE AL INSTANTE */}
+                  <div className="space-y-2 rounded-2xl border-2 border-indigo-300 bg-indigo-50/70 p-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="text-xs font-black uppercase tracking-wide text-indigo-950">
+                        🪑 Asientos asignados / Notas de agencia
+                      </label>
+                      {String(bRes.agency_notes || '').trim() && (
+                        <span className="rounded-full bg-indigo-600 px-2.5 py-0.5 text-[11px] font-extrabold text-white">
+                          {String(bRes.agency_notes).trim().slice(0, 60)}
+                        </span>
+                      )}
+                    </div>
+                    <textarea
+                      rows={2}
+                      value={boardingNoteDraft}
+                      onChange={(e) => setBoardingNoteDraft(e.target.value)}
+                      placeholder="Ej. Asientos 12, 13 y 14 (pasillo/ventana)..."
+                      className="w-full rounded-xl border border-indigo-300 bg-white px-3 py-2 text-sm font-bold text-slate-900"
+                    />
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] text-indigo-800">
+                        Se guarda directo en la reservación sin esperar a Gmail.
+                      </span>
+                      <button
+                        type="button"
+                        disabled={boardingBusyAction === 'note'}
+                        onClick={() => handleBoardingSaveNote(bRes)}
+                        className="rounded-xl bg-indigo-600 px-4 py-1.5 text-xs font-extrabold text-white hover:bg-indigo-700 disabled:opacity-50"
+                      >
+                        {boardingBusyAction === 'note' ? 'Guardando...' : '💾 Guardar nota'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* NOTA DEL CLIENTE (si existe) */}
+                  {String(bRes.client_notes || '').trim() && (
+                    <div className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950">
+                      <p className="font-extrabold text-amber-900">💬 Nota del cliente:</p>
+                      <p className="mt-0.5 whitespace-pre-wrap">{bRes.client_notes}</p>
+                    </div>
+                  )}
+
+                  {/* COBRO RÁPIDO EN PUERTA (SI HAY SALDO PENDIENTE — SIN SINCRONIZAR GMAIL) */}
+                  {bRemaining > 0 && !bCancelled && (
+                    <div className="space-y-2.5 rounded-2xl border-2 border-amber-400 bg-amber-50 p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <p className="text-xs font-black uppercase tracking-wide text-amber-950">
+                            💰 Saldo pendiente por cobrar al abordar
+                          </p>
+                          <p className="text-lg font-black text-amber-800">
+                            {formatMXN(bRemaining)}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setBoardingPayDraft(String(bRemaining))}
+                          className="rounded-lg border border-amber-400 bg-white px-2.5 py-1 text-[11px] font-extrabold text-amber-900 hover:bg-amber-100"
+                        >
+                          Poner total ({formatMXN(bRemaining)})
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0.01"
+                          value={boardingPayDraft}
+                          onChange={(e) => setBoardingPayDraft(e.target.value)}
+                          placeholder="Monto recibido ($)"
+                          className="w-36 rounded-xl border border-amber-400 bg-white px-3 py-2 text-sm font-black text-slate-900"
+                        />
+                        <button
+                          type="button"
+                          disabled={boardingBusyAction === 'pay'}
+                          onClick={() => handleBoardingQuickPayment(bRes, { alsoBoard: false })}
+                          className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-extrabold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50"
+                        >
+                          {boardingBusyAction === 'pay' ? 'Aplicando...' : '💵 Registrar abono'}
+                        </button>
+                        {!bBoardedAt && (
+                          <button
+                            type="button"
+                            disabled={boardingBusyAction === 'pay'}
+                            onClick={() => handleBoardingQuickPayment(bRes, { alsoBoard: true })}
+                            className="rounded-xl bg-slate-900 px-4 py-2 text-xs font-extrabold text-white shadow-sm hover:bg-slate-800 disabled:opacity-50"
+                          >
+                            {boardingBusyAction === 'pay'
+                              ? 'Aplicando...'
+                              : '💵 Cobrar y abordar ✓'}
+                          </button>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-amber-900">
+                        Registro exprés: suma al saldo al instante y omite la sincronización de Gmail para agilizar la fila.
+                      </p>
+                    </div>
+                  )}
+
+                  {/* LISTA DE ASISTENTES / PASAJEROS Y DETALLES */}
+                  <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs">
+                    <p className="font-extrabold uppercase tracking-wide text-slate-600">
+                      Pasajeros registrados ({bAttendees.length || bRes.totalSeats})
+                    </p>
+                    {bAttendees.length > 0 ? (
+                      <ul className="space-y-1 text-sm font-semibold text-slate-900">
+                        {bAttendees.map((name, idx) => (
+                          <li key={idx} className="flex items-center gap-2">
+                            <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-slate-200 text-[11px] font-bold text-slate-700">
+                              {idx + 1}
+                            </span>
+                            <span>{name}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="text-slate-600">{bRes.holder_name || 'Sin asistentes listados'}</p>
+                    )}
+
+                    {Array.isArray(bRes.package_selections) && bRes.package_selections.length > 0 && (
+                      <p className="border-t border-slate-200 pt-2 text-slate-700">
+                        <strong>Paquetes:</strong>{' '}
+                        {formatPackageSelectionsSummary(bRes.package_selections)}
+                      </p>
+                    )}
+                    {(bRes.room_summary ||
+                      (Array.isArray(bRes.room_arrangement) && bRes.room_arrangement.length > 0)) && (
+                      <p className="text-indigo-900">
+                        <strong>Hospedaje:</strong>{' '}
+                        {bRes.room_summary || formatRoomArrangementSummary(bRes.room_arrangement)}
+                      </p>
+                    )}
+                  </div>
+
+                  {boardingLocalFeedback && (
+                    <div className="rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-bold text-blue-900">
+                      {boardingLocalFeedback}
+                    </div>
+                  )}
+
+                  {/* Botones grandes de acción */}
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <button
+                      type="button"
+                      disabled={boardingBusyAction === 'board'}
+                      onClick={() => handleBoardingToggleBoarded(bRes)}
+                      className={`rounded-xl py-3 text-sm font-black shadow-sm transition disabled:opacity-50 ${
+                        bBoardedAt
+                          ? 'border-2 border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                          : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                      }`}
+                    >
+                      {boardingBusyAction === 'board'
+                        ? 'Actualizando...'
+                        : bBoardedAt
+                        ? 'Desmarcar abordaje'
+                        : '✓ Marcar como abordado'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBoardingActiveResId(null);
+                        setBoardingScanAlert(null);
+                        setBoardingLocalFeedback('');
+                        setBoardingScannerOpen(true);
+                      }}
+                      className="rounded-xl bg-blue-600 py-3 text-sm font-black text-white shadow-sm hover:bg-blue-700"
+                    >
+                      📷 Escanear siguiente QR
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Marcadores en vivo del viaje seleccionado */}
+          <div className="grid gap-3 sm:grid-cols-3">
+            <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-4">
+              <p className="text-[11px] font-bold uppercase tracking-wide text-emerald-800">
+                Abordados
+              </p>
+              <p className="mt-1 text-2xl font-black text-emerald-950">
+                {boardingStats.boardedSeats}{' '}
+                <span className="text-sm font-bold text-emerald-700">
+                  / {boardingStats.totalSeats} asientos
+                </span>
+              </p>
+              <p className="text-[11px] text-emerald-800">
+                {boardingStats.boardedResCount} de {boardingStats.totalRes} reservaciones
+              </p>
+            </div>
+
+            <div className="rounded-2xl border border-slate-200 bg-white p-4">
+              <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                Faltantes por abordar
+              </p>
+              <p className="mt-1 text-2xl font-black text-slate-900">
+                {boardingStats.missingSeats}{' '}
+                <span className="text-sm font-bold text-slate-500">asientos</span>
+              </p>
+              <p className="text-[11px] text-slate-500">
+                {Math.max(0, boardingStats.totalRes - boardingStats.boardedResCount)} reservación(es) pendiente(s)
+              </p>
+            </div>
+
+            <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4">
+              <p className="text-[11px] font-bold uppercase tracking-wide text-amber-800">
+                Por cobrar en puerta
+              </p>
+              <p className="mt-1 text-2xl font-black text-amber-900">
+                {formatMXN(boardingStats.pendingBalanceTotal)}
+              </p>
+              <p className="text-[11px] text-amber-800">
+                {boardingStats.balanceResCount} reservación(es) con saldo
+              </p>
+            </div>
+          </div>
+
+          {/* Lista de control de abordaje (toca cualquiera para ver/editar asientos o cobrar) */}
+          <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  { id: 'ALL', label: `Todos (${boardingTripReservations.length})` },
+                  {
+                    id: 'PENDING',
+                    label: `Faltantes (${Math.max(0, boardingStats.totalRes - boardingStats.boardedResCount)})`,
+                  },
+                  { id: 'BALANCE', label: `Con saldo (${boardingStats.balanceResCount})` },
+                  { id: 'BOARDED', label: `Abordados (${boardingStats.boardedResCount})` },
+                ].map((fOpt) => (
+                  <button
+                    key={fOpt.id}
+                    type="button"
+                    onClick={() => setBoardingFilter(fOpt.id)}
+                    className={`rounded-xl px-3 py-1.5 text-xs font-bold transition ${
+                      boardingFilter === fOpt.id
+                        ? 'bg-slate-900 text-white'
+                        : 'border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    {fOpt.label}
+                  </button>
+                ))}
+              </div>
+              <input
+                type="text"
+                value={boardingListQuery}
+                onChange={(e) => setBoardingListQuery(e.target.value)}
+                placeholder="Filtrar por nombre, folio o número de asiento..."
+                className="w-full rounded-xl border border-slate-300 px-3 py-1.5 text-xs sm:w-64"
+              />
+            </div>
+
+            {filteredBoardingList.length === 0 ? (
+              <p className="rounded-xl border border-dashed border-slate-200 p-5 text-center text-xs text-slate-500">
+                No hay reservaciones en esta lista para el filtro actual.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {filteredBoardingList.map((r) => {
+                  const boardedAt = getEffectiveBoardedAt(r);
+                  const isOpen = String(boardingActiveResId) === String(r.id);
+                  return (
+                    <div
+                      key={r.id}
+                      className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border p-3 text-xs transition ${
+                        isOpen
+                          ? 'border-blue-600 bg-blue-50/50 shadow-sm'
+                          : boardedAt
+                          ? 'border-emerald-200 bg-emerald-50/40'
+                          : 'border-slate-200 bg-white'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => openBoardingPassenger(r, false)}
+                        className="min-w-0 flex-1 text-left"
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="rounded bg-slate-900 px-2 py-0.5 font-mono text-[10px] font-bold text-white">
+                            {r.folio || 'SIN FOLIO'}
+                          </span>
+                          <span className="text-sm font-black text-slate-900">
+                            {r.holder_name || 'Sin nombre'}
+                          </span>
+                          <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-bold text-slate-700">
+                            {r.totalSeats} lugar{r.totalSeats === 1 ? '' : 'es'}
+                            {Number(r.lap_infants) > 0 ? ` (+${r.lap_infants} p.)` : ''}
+                          </span>
+                          {r.remaining > 0 ? (
+                            <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-extrabold text-amber-900">
+                              Debe {formatMXN(r.remaining)}
+                            </span>
+                          ) : (
+                            <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-extrabold text-emerald-800">
+                              ✓ Liquidada
+                            </span>
+                          )}
+                        </div>
+                        {String(r.agency_notes || '').trim() && (
+                          <p className="mt-1 font-bold text-indigo-800">
+                            🪑 {r.agency_notes}
+                          </p>
+                        )}
+                        {String(r.client_notes || '').trim() && (
+                          <p className="mt-0.5 text-[11px] text-amber-800">
+                            💬 {r.client_notes}
+                          </p>
+                        )}
+                      </button>
+
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => openBoardingPassenger(r, false)}
+                          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-bold text-slate-700 hover:bg-slate-50"
+                        >
+                          Abrir
+                        </button>
+                        <button
+                          type="button"
+                          disabled={boardingBusyAction === 'board'}
+                          onClick={() => handleBoardingToggleBoarded(r)}
+                          className={`rounded-lg px-3 py-1.5 text-[11px] font-extrabold transition ${
+                            boardedAt
+                              ? 'border border-emerald-400 bg-emerald-100 text-emerald-900 hover:bg-emerald-200'
+                              : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                          }`}
+                        >
+                          {boardedAt ? '✓ Abordó' : 'Abordar'}
+                        </button>
                       </div>
                     </div>
                   );
